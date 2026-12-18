@@ -204,7 +204,9 @@ with st.sidebar:
         [
             "Dashboard",
             "Projects",
+            "Inquiry tracker",
             "Design & reviews",
+            "BOQ",
             "Procurement",
             "Inspection & delivery",
             "Finance",
