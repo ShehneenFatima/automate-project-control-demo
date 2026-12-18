@@ -762,7 +762,7 @@ _LIFECYCLE = [
         ("total_cost_gst", "Total cost with GST (PKR)", "money"),
     ]),
     ("margin", "Profit margin", "Date", "Approved by", [
-        ("margin_pct", "Profit margin (%)", "percent"),
+        ("margin_pct", "Profit margin (% on cost)", "percent"),
     ]),
     ("submission", "Proposal submission", "Submission date", "Submitted by", [
         ("submitted_to", "Submitted to", "text"),
@@ -832,7 +832,8 @@ _GST_RATE = 18.0  # standard sales tax rate in Pakistan, used only for the hint
 
 
 def _quoted_price(cost: float, margin_pct: float) -> float:
-    return cost / (1 - margin_pct / 100) if cost and margin_pct < 100 else cost
+    """Profit is a markup on cost, so it can be above 100%: 120% on 1,000,000 quotes 2,200,000."""
+    return cost * (1 + margin_pct / 100)
 
 
 def _boq_lines(project_id: int) -> list[dict]:
@@ -867,7 +868,7 @@ def _stage_summary(project: dict, key: str) -> None:
     elif key == "margin":
         cost = _stage(pid, "cost_sheet").get("total_cost", 0.0)
         margin = _stage(pid, "margin").get("margin_pct", 0.0)
-        st.caption(f"Cost: **{_money(cost)}** · at **{margin:g}%** margin the quoted price is "
+        st.caption(f"Cost without GST: **{_money(cost)}** · with **{margin:g}%** profit on cost the quoted price is "
                    f"**{_money(_quoted_price(cost, margin))}**")
     elif key == "submission":
         cost = _stage(pid, "cost_sheet").get("total_cost", 0.0)
@@ -889,7 +890,7 @@ def _field_widget(spec: tuple, current, key: str, project_id: int):
     if kind == "money":
         return st.number_input(label, min_value=0.0, step=10000.0, value=float(current or 0), format="%.0f", key=key)
     if kind == "percent":
-        return st.number_input(label, min_value=0.0, max_value=99.0, step=0.5, value=float(current or 0), key=key)
+        return st.number_input(label, min_value=0.0, step=1.0, value=float(current or 0), key=key)
     options = spec[3]
     return st.selectbox(label, options, index=options.index(current) if current in options else 0, key=key)
 
