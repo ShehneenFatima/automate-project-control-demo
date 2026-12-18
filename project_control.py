@@ -758,7 +758,8 @@ _LIFECYCLE = [
     ("boq", "BOQ", "Date", "Prepared by", []),
     ("drawings", "Drawings", "Date", "Prepared by", []),
     ("cost_sheet", "Cost sheet", "Date", "Prepared by", [
-        ("total_cost", "Total cost (PKR)", "money"),
+        ("total_cost", "Total cost without GST (PKR)", "money"),
+        ("total_cost_gst", "Total cost with GST (PKR)", "money"),
     ]),
     ("margin", "Profit margin", "Date", "Approved by", [
         ("margin_pct", "Profit margin (%)", "percent"),
@@ -827,6 +828,9 @@ def _stage_date(project_id: int, key: str) -> str:
     return when.strftime("%d %b %Y") if when else ""
 
 
+_GST_RATE = 18.0  # standard sales tax rate in Pakistan, used only for the hint
+
+
 def _quoted_price(cost: float, margin_pct: float) -> float:
     return cost / (1 - margin_pct / 100) if cost and margin_pct < 100 else cost
 
@@ -856,7 +860,10 @@ def _stage_summary(project: dict, key: str) -> None:
         st.caption(f"Design items: **{len(items)}** · drawings attached to them: **{files}** · "
                    "manage them on **Design & reviews**.")
     elif key == "cost_sheet":
-        st.caption(f"For reference, BOQ total: **{_money(_boq_total(pid))}**")
+        cost = _stage(pid, "cost_sheet").get("total_cost", 0.0)
+        hint = f" · without-GST cost + {_GST_RATE:g}% GST = **{_money(cost * (1 + _GST_RATE / 100))}**" if cost else ""
+        st.caption(f"For reference, BOQ total: **{_money(_boq_total(pid))}**{hint}. "
+                   "Profit margin and the suggested quote use the cost without GST.")
     elif key == "margin":
         cost = _stage(pid, "cost_sheet").get("total_cost", 0.0)
         margin = _stage(pid, "margin").get("margin_pct", 0.0)
@@ -880,7 +887,7 @@ def _field_widget(spec: tuple, current, key: str, project_id: int):
     if kind == "textarea":
         return st.text_area(label, value=current or "", height=90, key=key).strip()
     if kind == "money":
-        return st.number_input(label, min_value=0.0, step=10000.0, value=float(current or 0), key=key)
+        return st.number_input(label, min_value=0.0, step=10000.0, value=float(current or 0), format="%.0f", key=key)
     if kind == "percent":
         return st.number_input(label, min_value=0.0, max_value=99.0, step=0.5, value=float(current or 0), key=key)
     options = spec[3]
