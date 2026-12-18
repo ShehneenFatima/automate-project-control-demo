@@ -4,11 +4,13 @@ import time
 
 import pandas as pd
 import streamlit as st
+from streamlit.errors import StreamlitSecretNotFoundError
 
 from layout import render_layout
+import project_control
 from search import BOT_NAME, load_materials, search
 
-st.set_page_config(page_title=BOT_NAME, page_icon=":material/warehouse:", layout="centered")
+st.set_page_config(page_title="Automate ProjectFlow", page_icon=":material/account_tree:", layout="wide")
 
 
 # ---------- Small UI fixes ----------
@@ -46,8 +48,15 @@ COOKIE = "pt_auth"
 SESSION_DAYS = 7
 
 
+def configured_users() -> dict:
+    try:
+        return st.secrets.get("users", {})
+    except StreamlitSecretNotFoundError:
+        return {}
+
+
 def _signing_key() -> bytes:
-    users = st.secrets.get("users", {})
+    users = configured_users()
     base = st.secrets.get("cookie_secret", "") or "|".join(f"{u}:{p}" for u, p in sorted(users.items()))
     return hashlib.sha256(("product-tracker|" + base).encode()).digest()
 
@@ -67,7 +76,7 @@ def read_token(token: str) -> str | None:
     good = hmac.new(_signing_key(), f"{user}|{expires}".encode(), hashlib.sha256).hexdigest()
     if not hmac.compare_digest(sig, good) or int(expires) < time.time():
         return None
-    return user if user in st.secrets.get("users", {}) else None
+    return user if user in configured_users() else None
 
 
 def set_cookie(value: str, max_age: int):
@@ -95,9 +104,12 @@ def check_login() -> bool:
             ss.user = user
             return True
 
-    users = st.secrets.get("users", {})
-    st.subheader(BOT_NAME)
-    st.caption("Engineering Store Assistant")
+    users = configured_users()
+    st.subheader("Automate ProjectFlow")
+    st.caption("Project-to-delivery control · Demo workspace")
+    if not users:
+        st.error("Login is not configured. Add authorized accounts under [users] in Streamlit Secrets.")
+        return False
     with st.form("login"):
         username = st.text_input("Username")
         password = st.text_input("Password", type="password")
@@ -127,8 +139,6 @@ def get_data() -> pd.DataFrame:
     return load_materials()
 
 
-df = get_data()
-
 if "messages" not in st.session_state:
     st.session_state.messages = []
 
@@ -144,7 +154,7 @@ def item_text(row: pd.Series) -> str:
     )
 
 
-def render_answer(msg: dict):
+def render_answer(msg: dict, materials: pd.DataFrame):
     kind = msg["kind"]
     if kind in ("chat", "welcome"):
         st.markdown(msg["label"])
@@ -153,7 +163,7 @@ def render_answer(msg: dict):
         st.markdown(f"Sorry, I couldn't find any item matching **{msg['label']}**.")
         return
 
-    items = df[df["sap_code"].isin(msg["sap_codes"])]
+    items = materials[materials["sap_code"].isin(msg["sap_codes"])]
     if items.empty:
         st.markdown("No item found.")
         return
@@ -174,8 +184,8 @@ def render_answer(msg: dict):
     st.image(render_layout(items[["rack", "side", "bin"]].to_dict("records")), width="stretch")
 
 
-def answer(prompt: str) -> dict:
-    result = search(prompt, df)
+def answer(prompt: str, materials: pd.DataFrame) -> dict:
+    result = search(prompt, materials)
     return {
         "role": "assistant",
         "kind": result.kind,
@@ -184,27 +194,55 @@ def answer(prompt: str) -> dict:
     }
 
 
-# ---------- Sidebar ----------
+# ---------- Workspace navigation ----------
 with st.sidebar:
+    st.markdown("## AUTOMATE")
+    st.caption("ProjectFlow · Demo")
     st.write(f"Logged in as **{st.session_state.user}**")
-    if st.button("Clear chat"):
+    page = st.radio(
+        "Workspace",
+        [
+            "Dashboard",
+            "Projects",
+            "Design & reviews",
+            "Procurement",
+            "Inspection & delivery",
+            "Finance",
+            "Store Assistant",
+        ],
+        label_visibility="collapsed",
+    )
+    st.divider()
+    if page == "Store Assistant" and st.button("Clear chat"):
         st.session_state.messages = []
         st.rerun()
     st.button("Logout", on_click=logout)
 
+if page == "Store Assistant":
+    try:
+        materials = get_data()
+    except FileNotFoundError:
+        st.error("Store inventory data is not available in this deployment. Ask an administrator to add the approved materials CSV.")
+        st.stop()
 
-# ---------- Chat ----------
-with st.chat_message("assistant"):
-    render_answer({"kind": "welcome", "label": f"Hello, I'm {BOT_NAME}. How can I help you today?"})
+    st.title(BOT_NAME)
+    st.caption("Engineering Store Assistant")
+    with st.chat_message("assistant"):
+        render_answer(
+            {"kind": "welcome", "label": f"Hello, I'm {BOT_NAME}. How can I help you today?"},
+            materials,
+        )
 
-for msg in st.session_state.messages:
-    with st.chat_message(msg["role"]):
-        if msg["role"] == "user":
-            st.markdown(msg["content"])
-        else:
-            render_answer(msg)
+    for msg in st.session_state.messages:
+        with st.chat_message(msg["role"]):
+            if msg["role"] == "user":
+                st.markdown(msg["content"])
+            else:
+                render_answer(msg, materials)
 
-if prompt := st.chat_input(f"Message {BOT_NAME}..."):
-    st.session_state.messages.append({"role": "user", "content": prompt})
-    st.session_state.messages.append(answer(prompt))
-    st.rerun()
+    if prompt := st.chat_input(f"Message {BOT_NAME}..."):
+        st.session_state.messages.append({"role": "user", "content": prompt})
+        st.session_state.messages.append(answer(prompt, materials))
+        st.rerun()
+else:
+    project_control.render(page)
