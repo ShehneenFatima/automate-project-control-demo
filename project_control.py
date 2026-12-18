@@ -10,6 +10,32 @@ import streamlit as st
 
 
 _INITIAL_DATA = {
+    "projects": [
+        {
+            "project": "Busbar Inspection System — Pilot",
+            "customer": "Northstar Power",
+            "stage": "Integration & testing",
+            "progress": 64,
+            "target_delivery": "22 Jan 2027",
+            "health": "On track",
+        },
+        {
+            "project": "Switchgear thermal survey",
+            "customer": "Metro Utilities",
+            "stage": "Site inspection",
+            "progress": 82,
+            "target_delivery": "08 Jan 2027",
+            "health": "Needs attention",
+        },
+        {
+            "project": "Substation monitoring upgrade",
+            "customer": "Westline Energy",
+            "stage": "Procurement",
+            "progress": 38,
+            "target_delivery": "15 Feb 2027",
+            "health": "On track",
+        },
+    ],
     "procurement": [
         {
             "item": "Industrial inspection camera",
@@ -95,6 +121,15 @@ _WORKSTREAMS = [
     ("Delivery & customer acceptance", "Report, handover, sign-off and closeout", "Upcoming"),
 ]
 
+_PROJECT_STAGES = [
+    "PO review & kickoff",
+    "Design & reviews",
+    "Procurement",
+    "Integration & testing",
+    "Site inspection",
+    "Delivery & closeout",
+]
+
 
 def _data() -> dict:
     if "projectflow_demo_data" not in st.session_state:
@@ -120,29 +155,14 @@ def _project_header() -> None:
 def _project_status_table() -> None:
     rows = [
         {
-            "Project": "Busbar Inspection System — Pilot",
-            "Customer": "Northstar Power",
-            "Stage": "Integration & testing",
-            "Progress": "64%",
-            "Target delivery": "22 Jan 2027",
-            "Health": "On track",
-        },
-        {
-            "Project": "Switchgear thermal survey",
-            "Customer": "Metro Utilities",
-            "Stage": "Site inspection",
-            "Progress": "82%",
-            "Target delivery": "08 Jan 2027",
-            "Health": "Needs attention",
-        },
-        {
-            "Project": "Substation monitoring upgrade",
-            "Customer": "Westline Energy",
-            "Stage": "Procurement",
-            "Progress": "38%",
-            "Target delivery": "15 Feb 2027",
-            "Health": "On track",
-        },
+            "Project": project["project"],
+            "Customer": project["customer"],
+            "Stage": project["stage"],
+            "Progress": f"{project['progress']}%",
+            "Target delivery": project["target_delivery"],
+            "Health": project["health"],
+        }
+        for project in _data()["projects"]
     ]
     st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
 
@@ -249,7 +269,47 @@ def _dashboard() -> None:
 
 
 def _projects() -> None:
-    st.title("Projects")
+    title_col, action_col = st.columns([5, 1], vertical_alignment="center")
+    with title_col:
+        st.title("Projects")
+    with action_col:
+        with st.container(horizontal_alignment="right"):
+            with st.popover(
+                "Add new project",
+                type="primary",
+                icon=":material/add:",
+                width="stretch",
+            ):
+                with st.form("new_project_form", clear_on_submit=True):
+                    project_name = st.text_input("Project name")
+                    customer = st.text_input("Customer")
+                    stage = st.selectbox("Project stage", _PROJECT_STAGES)
+                    progress = st.slider("Progress", min_value=0, max_value=100, value=0, format="%d%%")
+                    target_delivery = st.date_input("Target delivery", value=date.today())
+                    health = st.selectbox("Health", ["On track", "Needs attention", "At risk"])
+                    submitted = st.form_submit_button("Add project", type="primary")
+                if submitted:
+                    name = project_name.strip()
+                    customer_name = customer.strip()
+                    if not name or not customer_name:
+                        st.error("Enter both a project name and customer.")
+                    elif any(
+                        project["project"].casefold() == name.casefold()
+                        for project in _data()["projects"]
+                    ):
+                        st.error("A project with this name already exists.")
+                    else:
+                        _data()["projects"].append(
+                            {
+                                "project": name,
+                                "customer": customer_name,
+                                "stage": stage,
+                                "progress": progress,
+                                "target_delivery": target_delivery.strftime("%d %b %Y"),
+                                "health": health,
+                            }
+                        )
+                        _notify(f"{name} added to this demo session.")
     st.write("Track customer orders, project stage, accountable owners, and delivery health.")
     _project_status_table()
     st.divider()
