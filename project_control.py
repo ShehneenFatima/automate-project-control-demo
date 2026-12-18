@@ -175,7 +175,7 @@ def _project_picker(label: str, key: str, current: str = "") -> str:
 
 
 def _money(amount: float) -> str:
-    return f"USD {abs(amount):,.0f}"
+    return f"PKR {abs(amount):,.0f}"
 
 
 def _delivery_date(value: date | str) -> date:
@@ -674,7 +674,7 @@ _LIFECYCLE = [
     ("boq_approval", "BOQ approval", "Approval date", "Approved by", []),
     ("drawings", "Drawings", "Date", "Prepared by", []),
     ("cost_sheet", "Cost sheet", "Date", "Prepared by", [
-        ("total_cost", "Total cost (USD)", "money"),
+        ("total_cost", "Total cost (PKR)", "money"),
     ]),
     ("margin", "Profit margin", "Date", "Approved by", [
         ("margin_pct", "Profit margin (%)", "percent"),
@@ -682,16 +682,16 @@ _LIFECYCLE = [
     ("submission", "Proposal submission", "Submission date", "Submitted by", [
         ("submitted_to", "Submitted to", "text"),
         ("proposal_ref", "Proposal reference", "text"),
-        ("quoted_value", "Quoted value (USD)", "money"),
+        ("quoted_value", "Quoted value (PKR)", "money"),
     ]),
     ("po", "Purchase order (PO)", "PO date", "Followed up by", [
         ("po_status", "PO status", "select", ["Awaiting", "Received", "On hold", "Lost"]),
         ("po_number", "PO number", "text"),
-        ("po_value", "PO value (USD)", "money"),
+        ("po_value", "PO value (PKR)", "money"),
     ]),
     ("procurement", "Procurement", "Date", "Responsible", []),
     ("budget", "Budget approval", "Approval date", "Approved by", [
-        ("budget_amount", "Approved budget (USD)", "money"),
+        ("budget_amount", "Approved budget (PKR)", "money"),
     ]),
     ("site_visits", "Site visits", "Date", "Responsible", []),
     ("delivery", "Delivery", "Delivery date", "Delivered by", [
@@ -788,7 +788,7 @@ def _field_widget(spec: tuple, current, key: str, project_id: int):
     if kind == "textarea":
         return st.text_area(label, value=current or "", height=90, key=key).strip()
     if kind == "money":
-        return st.number_input(label, min_value=0.0, step=1000.0, value=float(current or 0), key=key)
+        return st.number_input(label, min_value=0.0, step=10000.0, value=float(current or 0), key=key)
     if kind == "percent":
         return st.number_input(label, min_value=0.0, max_value=99.0, step=0.5, value=float(current or 0), key=key)
     options = spec[3]
@@ -1078,7 +1078,7 @@ def _boq() -> None:
         cols = st.columns(3)
         qty = cols[0].number_input("Quantity", min_value=0.0, value=1.0, step=1.0, key=f"{form}_qty_{version}")
         unit = cols[1].selectbox("Unit", _UNITS, accept_new_options=True, key=f"{form}_unit_{version}")
-        rate = cols[2].number_input("Unit rate (USD)", min_value=0.0, step=100.0, key=f"{form}_rate_{version}")
+        rate = cols[2].number_input("Unit rate (PKR)", min_value=0.0, step=100.0, key=f"{form}_rate_{version}")
         submitted = st.form_submit_button("Add line", type="primary")
     if submitted:
         if not description or qty <= 0:
@@ -1156,7 +1156,7 @@ def _procurement() -> None:
         supplier = st.text_input("Supplier (if known)")
         po = st.text_input("PO / request number (if any)")
         due = st.date_input("Expected delivery", value=None, format="DD/MM/YYYY")
-        value = st.number_input("Estimated value (USD)", min_value=0.0, step=100.0)
+        value = st.number_input("Estimated value (PKR)", min_value=0.0, step=1000.0)
         submitted = st.form_submit_button("Add request")
     if submitted:
         if not item.strip():
@@ -1287,7 +1287,7 @@ def _finance() -> None:
         kind = st.selectbox("Transaction type", ["Customer receipt", "Customer invoice", "Supplier invoice", "Supplier payment"])
         party = st.text_input("Customer / supplier")
         reference = st.text_input("Invoice or payment reference")
-        amount = st.number_input("Amount (USD)", min_value=0.0, step=100.0)
+        amount = st.number_input("Amount (PKR)", min_value=0.0, step=1000.0)
         status = st.selectbox("Status", ["Pending", "Submitted", "Received", "Approved", "Paid", "Awaiting goods receipt"])
         when = st.date_input("Date / due date", value=None, format="DD/MM/YYYY")
         submitted = st.form_submit_button("Record transaction", type="primary")
@@ -1367,7 +1367,7 @@ def _edit_purchase(index: int) -> None:
         cols = st.columns(3)
         po = cols[0].text_input("PO / request number", value=row["po"])
         due = cols[1].date_input("Expected delivery", value=_parse_date(row["due"]), format="DD/MM/YYYY")
-        value = cols[2].number_input("Estimated value (USD)", min_value=0.0, step=100.0, value=float(row["value"]))
+        value = cols[2].number_input("Estimated value (PKR)", min_value=0.0, step=1000.0, value=float(row["value"]))
         cols = st.columns(2)
         status = cols[0].selectbox("Status", _PURCHASE_STATUS, index=_index_of(_PURCHASE_STATUS, row["status"]))
         receiver = cols[1].text_input("Received / updated by", value=row.get("receiver", ""))
@@ -1393,7 +1393,7 @@ def _edit_transaction(index: int) -> None:
         party = cols[1].text_input("Customer / supplier", value=row["party"])
         cols = st.columns(2)
         reference = cols[0].text_input("Invoice or payment reference", value=row["reference"])
-        amount = cols[1].number_input("Amount (USD)", min_value=0.0, step=100.0, value=float(abs(row["amount"])))
+        amount = cols[1].number_input("Amount (PKR)", min_value=0.0, step=1000.0, value=float(abs(row["amount"])))
         cols = st.columns(2)
         status = cols[0].selectbox("Status", _TRANSACTION_STATUS, index=_index_of(_TRANSACTION_STATUS, row["status"]))
         when = cols[1].date_input("Date / due date", value=_parse_date(row["date"]), format="DD/MM/YYYY")
@@ -1477,7 +1477,7 @@ def _edit_boq_line(line_id: int) -> None:
         cols = st.columns(3)
         qty = cols[0].number_input("Quantity", min_value=0.0, step=1.0, value=float(line["qty"]))
         unit = cols[1].selectbox("Unit", units, index=_index_of(units, line["unit"]), accept_new_options=True)
-        rate = cols[2].number_input("Unit rate (USD)", min_value=0.0, step=100.0, value=float(line["rate"]))
+        rate = cols[2].number_input("Unit rate (PKR)", min_value=0.0, step=100.0, value=float(line["rate"]))
         saved = st.form_submit_button("Save changes", type="primary")
     if saved:
         if not description.strip() or qty <= 0:
