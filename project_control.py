@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
-from datetime import date
+from datetime import date, datetime
 
 import pandas as pd
 import streamlit as st
@@ -12,27 +12,33 @@ import streamlit as st
 _INITIAL_DATA = {
     "projects": [
         {
+            "id": 1,
             "project": "Busbar Inspection System — Pilot",
+            "saved": True,
             "customer": "Northstar Power",
             "stage": "Integration & testing",
             "progress": 64,
-            "target_delivery": "22 Jan 2027",
+            "target_delivery": date(2027, 1, 22),
             "health": "On track",
         },
         {
+            "id": 2,
             "project": "Switchgear thermal survey",
+            "saved": True,
             "customer": "Metro Utilities",
             "stage": "Site inspection",
             "progress": 82,
-            "target_delivery": "08 Jan 2027",
+            "target_delivery": date(2027, 1, 8),
             "health": "Needs attention",
         },
         {
+            "id": 3,
             "project": "Substation monitoring upgrade",
+            "saved": True,
             "customer": "Westline Energy",
             "stage": "Procurement",
             "progress": 38,
-            "target_delivery": "15 Feb 2027",
+            "target_delivery": date(2027, 2, 15),
             "health": "On track",
         },
     ],
@@ -121,6 +127,9 @@ _WORKSTREAMS = [
     ("Delivery & customer acceptance", "Report, handover, sign-off and closeout", "Upcoming"),
 ]
 
+_HEALTH_OPTIONS = ["On track", "Needs attention", "At risk"]
+_PROGRESS_OPTIONS = list(range(0, 101, 5))
+
 _PROJECT_STAGES = [
     "PO review & kickoff",
     "Design & reviews",
@@ -146,10 +155,155 @@ def _money(amount: float) -> str:
     return f"USD {abs(amount):,.0f}"
 
 
+def _delivery_date(value: date | str) -> date:
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    return datetime.strptime(value, "%d %b %Y").date()
+
+
 def _project_header() -> None:
     st.caption("NORTHSTAR POWER  ·  CUSTOMER PO NSP-PO-8842  ·  PROJECT AI-2026-014")
     st.title("Busbar Inspection System — Pilot")
     st.write("Engineering, integration, and field inspection project")
+
+
+def _next_project_id() -> int:
+    return max((row["id"] for row in _data()["projects"]), default=0) + 1
+
+
+def _field_key(project_id: int, field: str) -> str:
+    return f"project_{project_id}_{field}"
+
+
+def _add_project_row() -> None:
+    _data()["projects"].append(
+        {
+            "id": _next_project_id(),
+            "project": "",
+            "customer": "",
+            "stage": _PROJECT_STAGES[0],
+            "progress": 0,
+            "target_delivery": date.today(),
+            "health": _HEALTH_OPTIONS[0],
+            "saved": False,
+        }
+    )
+
+
+def _draft_values(project_id: int) -> dict:
+    """Current (possibly unsaved) values of a row's widgets."""
+    get = lambda field: st.session_state.get(_field_key(project_id, field))
+    return {
+        "project": str(get("project") or "").strip(),
+        "customer": str(get("customer") or "").strip(),
+        "stage": get("stage"),
+        "progress": get("progress"),
+        "target_delivery": get("target_delivery"),
+        "health": get("health"),
+    }
+
+
+def _save_project_row(project_id: int) -> None:
+    row = next((r for r in _data()["projects"] if r["id"] == project_id), None)
+    if row is None:
+        return
+    draft = _draft_values(project_id)
+    missing = [label for label, field in (("project", "project"), ("customer", "customer")) if not draft[field]]
+    if missing:
+        st.session_state.projectflow_error = "Enter the " + " and ".join(missing) + " before saving."
+        return
+    row.update(draft)
+    row["saved"] = True
+    st.session_state.projectflow_notice = f"{row['project']} saved."
+
+
+def _delete_project(project_id: int) -> None:
+    projects = _data()["projects"]
+    row = next((r for r in projects if r["id"] == project_id), None)
+    if row is None:
+        return
+    projects.remove(row)
+    st.session_state.projectflow_notice = f"{row['project'] or 'Blank project row'} deleted."
+
+
+def _with_current(options: list, current) -> list:
+    return options if current in options or current in (None, "") else [*options, current]
+
+
+_ROW_WIDTHS = [3, 2.4, 2.2, 1.2, 1.7, 1.8, 1.6]
+
+
+def _project_editor_rows() -> None:
+    projects = _data()["projects"]
+    saved = [r for r in projects if r["saved"]]
+    project_names = sorted({r["project"] for r in saved if r["project"]})
+    customers = sorted({r["customer"] for r in saved if r["customer"]})
+
+    header = st.columns(_ROW_WIDTHS, vertical_alignment="bottom")
+    for col, label in zip(header, ["Project", "Customer", "Stage", "Progress", "Target delivery", "Health", ""]):
+        col.markdown(f"**{label}**")
+
+    if not projects:
+        st.info("No projects yet. Use **Add new project** to create one.")
+        return
+
+    for row in projects:
+        pid = row["id"]
+        cols = st.columns(_ROW_WIDTHS, vertical_alignment="center")
+        common = {"label_visibility": "collapsed"}
+        name_options = _with_current(project_names, row["project"])
+        cols[0].selectbox(
+            "Project", name_options,
+            index=name_options.index(row["project"]) if row["project"] else None,
+            placeholder="Select or type a project",
+            accept_new_options=True, key=_field_key(pid, "project"), **common,
+        )
+        customer_options = _with_current(customers, row["customer"])
+        cols[1].selectbox(
+            "Customer", customer_options,
+            index=customer_options.index(row["customer"]) if row["customer"] else None,
+            placeholder="Select or type a customer",
+            accept_new_options=True, key=_field_key(pid, "customer"), **common,
+        )
+        cols[2].selectbox(
+            "Stage", _PROJECT_STAGES,
+            index=_PROJECT_STAGES.index(row["stage"]) if row["stage"] in _PROJECT_STAGES else 0,
+            key=_field_key(pid, "stage"), **common,
+        )
+        progress_options = sorted(_with_current(_PROGRESS_OPTIONS, row["progress"]))
+        cols[3].selectbox(
+            "Progress", progress_options,
+            index=progress_options.index(row["progress"]),
+            format_func=lambda v: f"{v}%",
+            key=_field_key(pid, "progress"), **common,
+        )
+        cols[4].date_input(
+            "Target delivery", _delivery_date(row["target_delivery"]),
+            format="DD/MM/YYYY", key=_field_key(pid, "target_delivery"), **common,
+        )
+        cols[5].selectbox(
+            "Health", _HEALTH_OPTIONS,
+            index=_HEALTH_OPTIONS.index(row["health"]) if row["health"] in _HEALTH_OPTIONS else 0,
+            key=_field_key(pid, "health"), **common,
+        )
+
+        stored = {k: row[k] for k in ("project", "customer", "stage", "progress", "health")}
+        stored["target_delivery"] = _delivery_date(row["target_delivery"])
+        dirty = not row["saved"] or _draft_values(pid) != stored
+        with cols[6].container(horizontal=True, gap="small"):
+            st.button(
+                "", icon=":material/save:", key=f"project_{pid}_save",
+                help="Save changes" if dirty else "No unsaved changes",
+                type="primary" if dirty else "secondary",
+                on_click=_save_project_row, args=(pid,),
+            )
+            st.button(
+                "", icon=":material/delete:", key=f"project_{pid}_delete",
+                help="Delete this project",
+                on_click=_delete_project, args=(pid,),
+            )
 
 
 def _project_status_table() -> None:
@@ -159,10 +313,11 @@ def _project_status_table() -> None:
             "Customer": project["customer"],
             "Stage": project["stage"],
             "Progress": f"{project['progress']}%",
-            "Target delivery": project["target_delivery"],
+            "Target delivery": _delivery_date(project["target_delivery"]).strftime("%d %b %Y"),
             "Health": project["health"],
         }
         for project in _data()["projects"]
+        if project["saved"]
     ]
     st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
 
@@ -274,44 +429,17 @@ def _projects() -> None:
         st.title("Projects")
     with action_col:
         with st.container(horizontal_alignment="right"):
-            with st.popover(
+            st.button(
                 "Add new project",
                 type="primary",
                 icon=":material/add:",
-                width="stretch",
-            ):
-                with st.form("new_project_form", clear_on_submit=True):
-                    project_name = st.text_input("Project name")
-                    customer = st.text_input("Customer")
-                    stage = st.selectbox("Project stage", _PROJECT_STAGES)
-                    progress = st.slider("Progress", min_value=0, max_value=100, value=0, format="%d%%")
-                    target_delivery = st.date_input("Target delivery", value=date.today())
-                    health = st.selectbox("Health", ["On track", "Needs attention", "At risk"])
-                    submitted = st.form_submit_button("Add project", type="primary")
-                if submitted:
-                    name = project_name.strip()
-                    customer_name = customer.strip()
-                    if not name or not customer_name:
-                        st.error("Enter both a project name and customer.")
-                    elif any(
-                        project["project"].casefold() == name.casefold()
-                        for project in _data()["projects"]
-                    ):
-                        st.error("A project with this name already exists.")
-                    else:
-                        _data()["projects"].append(
-                            {
-                                "project": name,
-                                "customer": customer_name,
-                                "stage": stage,
-                                "progress": progress,
-                                "target_delivery": target_delivery.strftime("%d %b %Y"),
-                                "health": health,
-                            }
-                        )
-                        _notify(f"{name} added to this demo session.")
+                key="add_project_row",
+                on_click=_add_project_row,
+            )
     st.write("Track customer orders, project stage, accountable owners, and delivery health.")
-    _project_status_table()
+    _project_editor_rows()
+    st.caption("Pick a value from each dropdown, or type a new project or customer name. "
+               "Click the save icon to keep a row's changes. Changes are temporary to this demo session.")
     st.divider()
     _project_header()
     st.progress(0.64, text="Overall progress · 64%")
@@ -569,6 +697,9 @@ def render(view: str) -> None:
     notice = st.session_state.pop("projectflow_notice", None)
     if notice:
         st.success(notice)
+    error = st.session_state.pop("projectflow_error", None)
+    if error:
+        st.error(error)
     if view == "Dashboard":
         _dashboard()
     elif view == "Projects":
