@@ -768,6 +768,14 @@ _LIFECYCLE = [
         ("acceptance", "Customer acceptance", "select", ["Pending", "Accepted", "Accepted with remarks", "Rejected"]),
     ]),
 ]
+# From the BOQ onward every stage records who approved it (unless approval is already its main person field).
+_APPROVAL_FROM = "boq"
+_approval_started = False
+for _key, _title, _date_label, _person_label, _fields in _LIFECYCLE:
+    _approval_started = _approval_started or _key == _APPROVAL_FROM
+    if _approval_started and _person_label != "Approved by":
+        _fields.insert(0, ("approved_by", "Approved by", "text"))
+
 _PROJECT_STAGES = [title for _, title, *_ in _LIFECYCLE] + ["Completed"]
 
 
