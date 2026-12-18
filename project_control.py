@@ -164,6 +164,22 @@ def _load() -> None:
             data[collection].append(value)
     st.session_state.projectflow_demo_data = data
     st.session_state.projectflow_snapshot = _record_rows(data)
+    _merge_old_boq_approval(data)  # saved on the next sync
+
+
+def _merge_old_boq_approval(data: dict) -> None:
+    """The separate "BOQ approval" stage was folded into the BOQ stage's Approved by field."""
+    for project_id, stages in data["lifecycle"].items():
+        old = stages.pop("boq_approval", None)
+        if not old:
+            continue
+        boq = stages.setdefault("boq", {})
+        if old.get("person") and not boq.get("approved_by"):
+            boq["approved_by"] = old["person"]
+        if old.get("notes"):
+            boq["notes"] = "\n".join(n for n in (boq.get("notes", ""), f"BOQ approval: {old['notes']}") if n)
+        boq.setdefault("attachments", []).extend(old.get("attachments", []))
+        _sync_project_progress(project_id)
 
 
 def sync() -> bool:
@@ -740,7 +756,6 @@ _LIFECYCLE = [
         ("summary", "Architecture summary", "textarea"),
     ]),
     ("boq", "BOQ", "Date", "Prepared by", []),
-    ("boq_approval", "BOQ approval", "Approval date", "Approved by", []),
     ("drawings", "Drawings", "Date", "Prepared by", []),
     ("cost_sheet", "Cost sheet", "Date", "Prepared by", [
         ("total_cost", "Total cost (PKR)", "money"),
@@ -936,9 +951,6 @@ def _stage_form(project: dict, key: str, title: str, date_label: str, person_lab
         _reset_form(form)
         st.rerun()
     if submitted:
-        if status == "Done" and key == "boq_approval" and not person:
-            st.error("Enter who approved the BOQ before marking it done.")
-            return
         record.update(status=status, date=when, person=person, notes=notes, **values)
         record.setdefault("attachments", []).extend(_files_from_upload(uploads))
         _reset_form(form)
@@ -1161,19 +1173,14 @@ def _boq() -> None:
     pid = project["id"]
     items = {item["id"]: item for item in _design_items(pid)}
     lines = _boq_lines(pid)
-    approval = _lifecycle(pid).get("boq_approval", {})
+    approver = _lifecycle(pid).get("boq", {}).get("approved_by", "")
 
     metrics = st.columns(3)
     metrics[0].metric("BOQ lines", str(len(lines)))
     metrics[1].metric("BOQ total", _money(_boq_total(pid)))
-    if approval.get("status") == "Done":
-        when = approval.get("date")
-        metrics[2].metric("BOQ approval", "Approved",
-                          f"{approval.get('person', '')}{' · ' + when.strftime('%d %b %Y') if when else ''}",
-                          delta_color="off")
-    else:
-        metrics[2].metric("BOQ approval", approval.get("status", "Not started"))
-        st.caption("Record who approved the BOQ in the **Inquiry tracker** (stage 4, BOQ approval).")
+    metrics[2].metric("BOQ approved by", approver or "Not yet")
+    if not approver:
+        st.caption("Record who approved the BOQ in the **Inquiry tracker** (stage 3, BOQ → Approved by).")
 
     if lines:
         for line in lines:
