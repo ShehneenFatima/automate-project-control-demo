@@ -732,6 +732,7 @@ _CLOSED = {"Done", "Not applicable"}
 _LIFECYCLE = [
     ("inquiry", "Inquiry received", "Date received", "Received by", [
         ("source", "Received from (customer contact)", "text"),
+        ("email", "Contact email", "text"),
         ("channel", "Received via", "select", ["Email", "Phone", "Site visit", "Tender / portal", "Other"]),
         ("reference", "Inquiry reference", "text"),
     ]),
