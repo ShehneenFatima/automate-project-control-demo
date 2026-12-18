@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
+import base64
+import json
+import uuid
 from copy import deepcopy
 from datetime import date, datetime
 
 import pandas as pd
 import streamlit as st
+
+import db
 
 
 _INITIAL_DATA = {
@@ -77,16 +82,95 @@ def _log(message: str) -> None:
 def _notify(message: str) -> None:
     st.session_state.projectflow_notice = message
     _log(message)
+    _save_changes()
     st.rerun()
+
+
+# ---------------------------------------------------------------------------
+# Database sync: every entry is one row; only changed entries are written
+# ---------------------------------------------------------------------------
+
+_LIST_COLLECTIONS = ["projects", "procurement", "transactions", "findings", "design_items", "boq", "activity"]
+
+
+def _iter_attachments(value):
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if key == "attachments" and isinstance(item, list):
+                yield from (a for a in item if isinstance(a, dict))
+            else:
+                yield from _iter_attachments(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from _iter_attachments(item)
+
+
+def _store_inline_attachments(data: dict) -> None:
+    """Move file contents kept in memory (older sessions, backups) into the database."""
+    for attachment in _iter_attachments(data):
+        if "data" in attachment:
+            attachment["id"] = db.save_attachment(
+                attachment["name"], attachment.get("type"), attachment.get("size", 0), attachment.pop("data")
+            )
+
+
+def _record_rows(data: dict) -> dict:
+    _store_inline_attachments(data)
+    rows = {}
+    for collection in _LIST_COLLECTIONS:
+        for row in data.get(collection, []):
+            row.setdefault("id", uuid.uuid4().hex)
+            rows[(collection, str(row["id"]))] = json.dumps(_to_json(row), sort_keys=True)
+    for project_id, record in data.get("lifecycle", {}).items():
+        rows[("lifecycle", str(project_id))] = json.dumps(_to_json(record), sort_keys=True)
+    return rows
+
+
+def _save_changes() -> None:
+    data = st.session_state.get("projectflow_demo_data")
+    if data is None:
+        return
+    rows = _record_rows(data)
+    snapshot = st.session_state.get("projectflow_snapshot", {})
+    changed = {key: value for key, value in rows.items() if snapshot.get(key) != value}
+    removed = set(snapshot) - set(rows)
+    if changed or removed:
+        db.save_rows(changed, removed)
+    st.session_state.projectflow_snapshot = rows
+
+
+def _load() -> None:
+    data = deepcopy(_INITIAL_DATA)
+    for collection, key, text in db.load_rows():
+        value = _from_json(json.loads(text))
+        if collection == "lifecycle":
+            data["lifecycle"][int(key)] = value
+        elif collection in data:
+            data[collection].append(value)
+    st.session_state.projectflow_demo_data = data
+    st.session_state.projectflow_snapshot = _record_rows(data)
+
+
+def sync() -> bool:
+    """Save this session's changes, then load everyone's latest entries. Call once per run."""
+    try:
+        _save_changes()
+        _load()
+        return True
+    except Exception as error:  # keep the app usable if the database is unreachable
+        st.session_state.projectflow_db_error = str(error)
+        _data()
+        return False
 
 
 def _saved_projects() -> list[dict]:
     return [row for row in _data()["projects"] if row.get("saved")]
 
 
-def _project_picker(label: str, key: str) -> str:
-    names = [row["project"] for row in _saved_projects()]
-    choice = st.selectbox(label, names, index=None, placeholder="Select a project (optional)", key=key)
+def _project_picker(label: str, key: str, current: str = "") -> str:
+    names = _with_current([row["project"] for row in _saved_projects()], current if current != "—" else "")
+    choice = st.selectbox(label, names, index=names.index(current) if current in names else None,
+                          placeholder="Select a project (optional)", key=key)
     return choice or ""
 
 
@@ -309,24 +393,21 @@ def _procurement_table() -> None:
     if not rows:
         st.info("No purchase orders or requests yet. Add one below.")
         return
-    st.dataframe(
-        pd.DataFrame(
-            [
-                {
-                    "Project": row.get("project") or "—",
-                    "Item": row["item"],
-                    "Supplier": row["supplier"],
-                    "PO / request no.": row["po"] or "—",
-                    "Expected": row["due"],
-                    "Value": _money(row["value"]),
-                    "Received by": row.get("receiver") or "—",
-                    "Status": row["status"],
-                }
-                for row in rows
-            ]
-        ),
-        hide_index=True,
-        width="stretch",
+    _entry_rows(
+        rows,
+        [
+            ("Project", lambda r: r.get("project")),
+            ("Item", lambda r: r["item"]),
+            ("Supplier", lambda r: r["supplier"]),
+            ("PO / request no.", lambda r: r["po"]),
+            ("Expected", lambda r: r["due"]),
+            ("Value", lambda r: _money(r["value"])),
+            ("Received by", lambda r: r.get("receiver")),
+            ("Status", lambda r: r["status"]),
+        ],
+        [1.6, 2, 1.6, 1.3, 1.2, 1.1, 1.2, 1.6],
+        _edit_purchase,
+        "purchase",
     )
 
 
@@ -335,23 +416,20 @@ def _finance_table() -> None:
     if not rows:
         st.info("No transactions yet. Record one below.")
         return
-    st.dataframe(
-        pd.DataFrame(
-            [
-                {
-                    "Project": row.get("project") or "—",
-                    "Transaction": row["type"],
-                    "Payer / payee": row["party"],
-                    "Reference": row["reference"],
-                    "Date / due": row["date"],
-                    "Amount": ("+" if row["amount"] > 0 else "−") + _money(row["amount"]),
-                    "Status": row["status"],
-                }
-                for row in rows
-            ]
-        ),
-        hide_index=True,
-        width="stretch",
+    _entry_rows(
+        rows,
+        [
+            ("Project", lambda r: r.get("project")),
+            ("Transaction", lambda r: r["type"]),
+            ("Payer / payee", lambda r: r["party"]),
+            ("Reference", lambda r: r["reference"]),
+            ("Date / due", lambda r: r["date"]),
+            ("Amount", lambda r: ("+" if r["amount"] > 0 else "−") + _money(r["amount"])),
+            ("Status", lambda r: r["status"]),
+        ],
+        [1.6, 1.5, 1.8, 1.8, 1.2, 1.3, 1.4],
+        _edit_transaction,
+        "transaction",
     )
 
 
@@ -465,8 +543,7 @@ def _projects() -> None:
     st.write("Track customer orders, project stage, accountable owners, and delivery health.")
     _project_editor_rows()
     st.caption("Pick a value from each dropdown, or type a new project, customer or stage. "
-               "Use the comment icon to add notes against any column, then click save to keep the row. "
-               "Changes are temporary to this demo session.")
+               "Use the comment icon to add notes against any column, then click save to keep the row.")
 
 
 # ---------------------------------------------------------------------------
@@ -491,22 +568,27 @@ def _file_size(size: int) -> str:
 
 
 def _files_from_upload(uploads) -> list[dict]:
-    return [
-        {
-            "name": upload.name,
-            "type": upload.type or "application/octet-stream",
-            "size": upload.size,
-            "data": upload.getvalue(),
-            "uploaded": date.today(),
-            "by": st.session_state.get("user", ""),
-        }
-        for upload in uploads or []
-    ]
+    files = []
+    for upload in uploads or []:
+        mime = upload.type or "application/octet-stream"
+        files.append(
+            {
+                "id": db.save_attachment(upload.name, mime, upload.size, upload.getvalue()),
+                "name": upload.name,
+                "type": mime,
+                "size": upload.size,
+                "uploaded": date.today(),
+                "by": st.session_state.get("user", ""),
+            }
+        )
+    return files
 
 
 def _remove_attachment(files: list, index: int) -> None:
     if 0 <= index < len(files):
         removed = files.pop(index)
+        if removed.get("id"):
+            db.delete_attachment(removed["id"])
         st.session_state.projectflow_notice = f"Attachment removed · {removed['name']}"
 
 
@@ -514,11 +596,13 @@ def _attachment_list(files: list, key: str) -> None:
     """Each attachment as a download button (saves the file to the PC) with a remove button."""
     if not files:
         return
+    engine = db.engine()
     for index, file in enumerate(files):
         left, right = st.columns([12, 1], vertical_alignment="center")
         left.download_button(
             f"{file['name']}  ·  {_file_size(file['size'])}  ·  {file['uploaded'].strftime('%d %b %Y')}",
-            data=file["data"],
+            data=(lambda aid=file.get("id"), raw=file.get("data"): raw if raw is not None
+                  else db.read_attachment(aid, engine)),  # fetched only when clicked
             file_name=file["name"],
             mime=file["type"],
             icon=":material/download:",
@@ -748,6 +832,8 @@ def _site_visits(project: dict) -> None:
     visits = _stage(pid, "site_visits").setdefault("visits", [])
     for index, visit in enumerate(visits):
         with st.container(border=True):
+            if st.button("Edit visit", icon=":material/edit:", type="tertiary", key=f"visit_edit_{pid}_{index}"):
+                _edit_site_visit(pid, index)
             st.markdown(f"**Visit {index + 1} · {visit['date'].strftime('%d %b %Y') if visit['date'] else 'No date'}"
                         f" · {visit['by']}**  \n{visit['purpose']}")
             if visit["notes"]:
@@ -902,10 +988,13 @@ def _design() -> None:
     for item in items:
         lines = [line for line in _data()["boq"] if line.get("design_item_id") == item["id"]]
         with st.container(border=True):
-            head, actions = st.columns([12, 1], vertical_alignment="center")
+            head, edit_col, delete_col = st.columns([12, 1, 1], vertical_alignment="center")
             head.markdown(f"**{item['name']}** · {item['discipline']} · :blue-badge[{item['status']}]")
-            actions.button("", icon=":material/delete:", help="Delete this design item", type="tertiary",
-                           key=f"design_delete_{item['id']}", on_click=_delete_design_item, args=(item["id"],))
+            if edit_col.button("", icon=":material/edit:", help="Edit this design item", type="tertiary",
+                               key=f"design_edit_{item['id']}"):
+                _edit_design_item(item["id"])
+            delete_col.button("", icon=":material/delete:", help="Delete this design item", type="tertiary",
+                              key=f"design_delete_{item['id']}", on_click=_delete_design_item, args=(item["id"],))
             details = [f"Lead: **{item['lead']}**"]
             if item["revision"]:
                 details.append(f"Drawing / rev: **{item['revision']}**")
@@ -914,25 +1003,6 @@ def _design() -> None:
             if item["description"]:
                 st.write(item["description"])
             _attachment_list(item["attachments"], f"design_{item['id']}")
-            update_form = f"design_update_{item['id']}"
-            version = _form_version(update_form)
-            with st.expander("Update status / add revision or drawings"):
-                with st.form(f"{update_form}_{version}"):
-                    cols = st.columns(3)
-                    new_status = cols[0].selectbox("Review status", _DESIGN_STATUS,
-                                                   index=_DESIGN_STATUS.index(item["status"]),
-                                                   key=f"{update_form}_status_{version}")
-                    new_revision = cols[1].text_input("Drawing no. / revision", value=item["revision"],
-                                                      key=f"{update_form}_rev_{version}").strip()
-                    new_lead = cols[2].text_input("Lead", value=item["lead"], key=f"{update_form}_lead_{version}").strip()
-                    uploads = st.file_uploader("Attach more files from PC", accept_multiple_files=True,
-                                               key=f"{update_form}_files_{version}")
-                    saved = st.form_submit_button("Save changes", type="primary")
-                if saved:
-                    item.update(status=new_status, revision=new_revision, lead=new_lead or item["lead"])
-                    item["attachments"].extend(_files_from_upload(uploads))
-                    _reset_form(update_form)
-                    _notify(f"{project['project']} · {item['name']} · {new_status.lower()}")
 
 
 # ---------------------------------------------------------------------------
@@ -975,7 +1045,7 @@ def _boq() -> None:
 
     if lines:
         for line in lines:
-            cols = st.columns([3, 2.2, 1, 0.8, 1.3, 1.4, 0.5], vertical_alignment="center")
+            cols = st.columns([3, 2.2, 1, 0.8, 1.3, 1.4, 0.5, 0.5], vertical_alignment="center")
             item = items.get(line.get("design_item_id"))
             cols[0].markdown(f"**{line['description']}**" + (f"  \n{line['make']}" if line["make"] else ""))
             cols[1].caption(f"{line['category']}" + (f" · {item['name']}" if item else ""))
@@ -983,7 +1053,10 @@ def _boq() -> None:
             cols[3].write(line["unit"])
             cols[4].write(_money(line["rate"]))
             cols[5].write(f"**{_money(line['qty'] * line['rate'])}**")
-            cols[6].button("", icon=":material/delete:", help="Remove this line", type="tertiary",
+            if cols[6].button("", icon=":material/edit:", help="Edit this line", type="tertiary",
+                              key=f"boq_edit_{line['id']}"):
+                _edit_boq_line(line["id"])
+            cols[7].button("", icon=":material/delete:", help="Remove this line", type="tertiary",
                            key=f"boq_delete_{line['id']}", on_click=_delete_boq_line, args=(line["id"],))
     else:
         st.info("No BOQ lines for this project yet.")
@@ -1169,7 +1242,20 @@ def _inspection() -> None:
 
     st.subheader("Recorded locations")
     if findings:
-        st.dataframe(pd.DataFrame(findings), hide_index=True, width="stretch")
+        _entry_rows(
+            findings,
+            [
+                ("Project", lambda r: r.get("project")),
+                ("Location", lambda r: r["location"]),
+                ("Inspected by", lambda r: r["inspector"]),
+                ("Result", lambda r: r["result"]),
+                ("Evidence", lambda r: r["evidence"]),
+                ("Notes", lambda r: r["notes"]),
+            ],
+            [1.5, 1.6, 1.4, 1.5, 1.6, 2.2],
+            _edit_finding,
+            "finding",
+        )
     else:
         st.info("No inspection records yet.")
 
@@ -1226,11 +1312,298 @@ def _finance() -> None:
     st.caption("Tracking only—no bank, payment processor, or accounting system is connected.")
 
 
+# ---------------------------------------------------------------------------
+# Entry lists with an Edit button on each row
+# ---------------------------------------------------------------------------
+
+_PURCHASE_STATUS = [
+    "Request pending approval", "PO approved", "In transit", "Awaiting delivery",
+    "Received — inspection pending", "Received and inspected", "Overdue",
+]
+_TRANSACTION_TYPES = ["Customer receipt", "Customer invoice", "Supplier invoice", "Supplier payment"]
+_TRANSACTION_STATUS = ["Pending", "Submitted", "Received", "Approved", "Paid", "Awaiting goods receipt"]
+_INSPECTION_RESULTS = ["Pass", "Finding requires review", "Not accessible"]
+
+
+def _parse_date(text: str | date | None) -> date | None:
+    if isinstance(text, date):
+        return text
+    try:
+        return datetime.strptime(str(text), "%d %b %Y").date()
+    except ValueError:
+        return None
+
+
+def _date_text(value: date | None) -> str:
+    return value.strftime("%d %b %Y") if value else "To be confirmed"
+
+
+def _index_of(options: list, current, default: int = 0) -> int:
+    return options.index(current) if current in options else default
+
+
+def _entry_rows(records: list, columns: list, widths: list, on_edit, key: str) -> None:
+    """Show records as rows, each with an Edit button that opens a dialog."""
+    header = st.columns([*widths, 0.5], vertical_alignment="bottom")
+    for col, (label, _) in zip(header, columns):
+        col.markdown(f"**{label}**")
+    for index, record in enumerate(records):
+        cols = st.columns([*widths, 0.5], vertical_alignment="center")
+        for col, (_, value) in zip(cols, columns):
+            col.write(value(record) or "—")
+        if cols[-1].button("", icon=":material/edit:", help="Edit this entry", type="tertiary",
+                           key=f"{key}_edit_{index}"):
+            on_edit(index)
+
+
+@st.dialog("Edit purchase request / order", width="large")
+def _edit_purchase(index: int) -> None:
+    row = _data()["procurement"][index]
+    with st.form("edit_purchase"):
+        project = _project_picker("Project", "edit_purchase_project", row.get("project", ""))
+        cols = st.columns(2)
+        item = cols[0].text_input("Item / service", value=row["item"])
+        supplier = cols[1].text_input("Supplier", value=row["supplier"])
+        cols = st.columns(3)
+        po = cols[0].text_input("PO / request number", value=row["po"])
+        due = cols[1].date_input("Expected delivery", value=_parse_date(row["due"]), format="DD/MM/YYYY")
+        value = cols[2].number_input("Estimated value (USD)", min_value=0.0, step=100.0, value=float(row["value"]))
+        cols = st.columns(2)
+        status = cols[0].selectbox("Status", _PURCHASE_STATUS, index=_index_of(_PURCHASE_STATUS, row["status"]))
+        receiver = cols[1].text_input("Received / updated by", value=row.get("receiver", ""))
+        saved = st.form_submit_button("Save changes", type="primary")
+    if saved:
+        if not item.strip():
+            st.error("Enter an item or service.")
+        elif status.startswith("Received") and not receiver.strip():
+            st.error("Enter who received the goods.")
+        else:
+            row.update(project=project, item=item.strip(), supplier=supplier.strip() or "Supplier to be confirmed",
+                       po=po.strip(), due=_date_text(due), value=value, status=status, receiver=receiver.strip())
+            _notify(f"Purchase updated · {row['item']}")
+
+
+@st.dialog("Edit transaction", width="large")
+def _edit_transaction(index: int) -> None:
+    row = _data()["transactions"][index]
+    with st.form("edit_transaction"):
+        project = _project_picker("Project", "edit_transaction_project", row.get("project", ""))
+        cols = st.columns(2)
+        kind = cols[0].selectbox("Transaction type", _TRANSACTION_TYPES, index=_index_of(_TRANSACTION_TYPES, row["type"]))
+        party = cols[1].text_input("Customer / supplier", value=row["party"])
+        cols = st.columns(2)
+        reference = cols[0].text_input("Invoice or payment reference", value=row["reference"])
+        amount = cols[1].number_input("Amount (USD)", min_value=0.0, step=100.0, value=float(abs(row["amount"])))
+        cols = st.columns(2)
+        status = cols[0].selectbox("Status", _TRANSACTION_STATUS, index=_index_of(_TRANSACTION_STATUS, row["status"]))
+        when = cols[1].date_input("Date / due date", value=_parse_date(row["date"]), format="DD/MM/YYYY")
+        saved = st.form_submit_button("Save changes", type="primary")
+    if saved:
+        if not party.strip() or not reference.strip() or amount <= 0:
+            st.error("Enter the party, reference, and a positive amount.")
+        else:
+            outgoing = kind in {"Supplier invoice", "Supplier payment"}
+            row.update(project=project, type=kind, party=party.strip(), reference=reference.strip(),
+                       amount=-amount if outgoing else amount, status=status, date=_date_text(when))
+            _notify(f"Transaction updated · {row['party']} · {_money(amount)}")
+
+
+@st.dialog("Edit inspection record", width="large")
+def _edit_finding(index: int) -> None:
+    row = _data()["findings"][index]
+    with st.form("edit_finding"):
+        project = _project_picker("Project", "edit_finding_project", row.get("project", ""))
+        cols = st.columns(2)
+        location = cols[0].text_input("Location / equipment ID", value=row["location"])
+        inspector = cols[1].text_input("Inspected by", value=row["inspector"])
+        cols = st.columns(2)
+        result = cols[0].selectbox("Result", _INSPECTION_RESULTS, index=_index_of(_INSPECTION_RESULTS, row["result"]))
+        evidence = cols[1].text_input("Evidence reference", value=row["evidence"])
+        notes = st.text_input("Notes", value=row["notes"])
+        saved = st.form_submit_button("Save changes", type="primary")
+    if saved:
+        if not location.strip() or not inspector.strip() or not evidence.strip():
+            st.error("Location, inspector and evidence reference are required.")
+        else:
+            row.update(project=project or "—", location=location.strip(), inspector=inspector.strip(),
+                       result=result, evidence=evidence.strip(), notes=notes.strip())
+            _notify(f"Inspection record updated · {row['location']}")
+
+
+@st.dialog("Edit design item", width="large")
+def _edit_design_item(item_id: int) -> None:
+    item = next(i for i in _data()["design_items"] if i["id"] == item_id)
+    disciplines = _with_current(_merged_options(_DISCIPLINES, {i["discipline"] for i in _data()["design_items"]}),
+                                item["discipline"])
+    with st.form("edit_design_item"):
+        cols = st.columns(2)
+        discipline = cols[0].selectbox("Type", disciplines, index=_index_of(disciplines, item["discipline"]),
+                                       accept_new_options=True)
+        name = cols[1].text_input("Design item", value=item["name"])
+        description = st.text_area("Description / design change", value=item["description"], height=90)
+        cols = st.columns(3)
+        revision = cols[0].text_input("Drawing no. / revision", value=item["revision"])
+        lead = cols[1].text_input("Lead", value=item["lead"])
+        status = cols[2].selectbox("Review status", _DESIGN_STATUS, index=_index_of(_DESIGN_STATUS, item["status"]))
+        uploads = st.file_uploader("Attach more drawings / files from PC", accept_multiple_files=True)
+        saved = st.form_submit_button("Save changes", type="primary")
+    if saved:
+        if not discipline or not name.strip() or not lead.strip():
+            st.error("Enter the type, the design item and its lead.")
+        else:
+            item.update(discipline=discipline.strip(), name=name.strip(), description=description.strip(),
+                        revision=revision.strip(), lead=lead.strip(), status=status)
+            item["attachments"].extend(_files_from_upload(uploads))
+            _notify(f"Design item updated · {item['name']}")
+
+
+@st.dialog("Edit BOQ line", width="large")
+def _edit_boq_line(line_id: int) -> None:
+    line = next(l for l in _data()["boq"] if l["id"] == line_id)
+    items = {item["id"]: item for item in _design_items(line["project_id"])}
+    item_ids = list(items)
+    categories = _with_current(_merged_options(_DISCIPLINES, {l["category"] for l in _data()["boq"]}), line["category"])
+    units = _with_current(_UNITS, line["unit"])
+    with st.form("edit_boq_line"):
+        cols = st.columns(2)
+        design_id = cols[0].selectbox("Design item", item_ids, index=_index_of(item_ids, line.get("design_item_id"), None),
+                                      format_func=lambda i: f"{items[i]['name']} · {items[i]['discipline']}",
+                                      placeholder="Not linked")
+        category = cols[1].selectbox("Category", categories, index=_index_of(categories, line["category"]),
+                                     accept_new_options=True)
+        cols = st.columns(2)
+        description = cols[0].text_input("Item description", value=line["description"])
+        make = cols[1].text_input("Make / model", value=line["make"])
+        cols = st.columns(3)
+        qty = cols[0].number_input("Quantity", min_value=0.0, step=1.0, value=float(line["qty"]))
+        unit = cols[1].selectbox("Unit", units, index=_index_of(units, line["unit"]), accept_new_options=True)
+        rate = cols[2].number_input("Unit rate (USD)", min_value=0.0, step=100.0, value=float(line["rate"]))
+        saved = st.form_submit_button("Save changes", type="primary")
+    if saved:
+        if not description.strip() or qty <= 0:
+            st.error("Enter the item description and a quantity above zero.")
+        else:
+            line.update(design_item_id=design_id, category=(category or "Other").strip(),
+                        description=description.strip(), make=make.strip(), qty=qty, unit=unit or "Nos", rate=rate)
+            _notify(f"BOQ line updated · {line['description']}")
+
+
+@st.dialog("Edit site visit", width="large")
+def _edit_site_visit(project_id: int, index: int) -> None:
+    visit = _stage(project_id, "site_visits")["visits"][index]
+    with st.form("edit_site_visit"):
+        cols = st.columns(2)
+        when = cols[0].date_input("Visit date", value=visit["date"], format="DD/MM/YYYY")
+        by = cols[1].text_input("Visited by", value=visit["by"])
+        purpose = st.text_input("Purpose", value=visit["purpose"])
+        notes = st.text_area("Observations / notes", value=visit["notes"], height=90)
+        uploads = st.file_uploader("Attach more files from PC", accept_multiple_files=True)
+        saved = st.form_submit_button("Save changes", type="primary")
+    if saved:
+        if not by.strip() or not purpose.strip():
+            st.error("Enter who visited and the purpose of the visit.")
+        else:
+            visit.update(date=when, by=by.strip(), purpose=purpose.strip(), notes=notes.strip())
+            visit["attachments"].extend(_files_from_upload(uploads))
+            _notify(f"Site visit updated · {visit['purpose']}")
+
+
+# ---------------------------------------------------------------------------
+# Backup / restore (all entries live only in the browser session)
+# ---------------------------------------------------------------------------
+
+
+def _to_json(value):
+    if isinstance(value, bytes):
+        return {"__bytes__": base64.b64encode(value).decode()}
+    if isinstance(value, datetime):
+        return {"__date__": value.date().isoformat()}
+    if isinstance(value, date):
+        return {"__date__": value.isoformat()}
+    if isinstance(value, dict):
+        return {str(k): _to_json(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_to_json(v) for v in value]
+    return value
+
+
+def _from_json(value):
+    if isinstance(value, dict):
+        if set(value) == {"__bytes__"}:
+            return base64.b64decode(value["__bytes__"])
+        if set(value) == {"__date__"}:
+            return date.fromisoformat(value["__date__"])
+        return {k: _from_json(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_from_json(v) for v in value]
+    return value
+
+
+def _restore_backup() -> None:
+    upload = st.session_state.get("projectflow_restore_file")
+    if upload is None:
+        return
+    try:
+        restored = _from_json(json.loads(upload.getvalue()))
+        lifecycle = {int(k): v for k, v in restored.get("lifecycle", {}).items()}
+    except (ValueError, TypeError, AttributeError):
+        st.session_state.projectflow_error = "That file is not a ProjectFlow backup."
+        return
+    data = _data()
+    added = 0
+    for collection in _LIST_COLLECTIONS:
+        current = {str(row.get("id")): row for row in data[collection] if "id" in row}
+        for row in restored.get(collection, []):
+            existing = current.get(str(row.get("id")))
+            if existing is not None:
+                existing.update(row)
+            else:
+                data[collection].append(row)
+                added += 1
+    for project_id, record in lifecycle.items():
+        data["lifecycle"].setdefault(project_id, {}).update(record)
+    _save_changes()
+    st.session_state.projectflow_notice = f"Backup restored · {added} entries added, existing entries kept."
+
+
+def _with_file_contents(data: dict, engine) -> dict:
+    copy = deepcopy(data)
+    for attachment in _iter_attachments(copy):
+        if "data" not in attachment and attachment.get("id"):
+            attachment["data"] = db.read_attachment(attachment["id"], engine)
+    return copy
+
+
+def backup_controls() -> None:
+    """Sidebar: download all entries (with attachments) and restore them later."""
+    with st.expander("Backup / restore", icon=":material/backup:"):
+        st.caption("Download every entry and file as one backup file. "
+                   "Restoring adds entries from a backup and keeps the existing ones.")
+        st.download_button(
+            "Download backup",
+            data=lambda data=_data(), engine=db.engine(): json.dumps(_to_json(_with_file_contents(data, engine))),
+            file_name=f"projectflow-backup-{date.today().isoformat()}.json",
+            mime="application/json",
+            icon=":material/download:",
+            on_click="ignore",
+            width="stretch",
+        )
+        st.file_uploader("Restore from backup", type="json", key="projectflow_restore_file")
+        st.button("Restore", icon=":material/restore:", width="stretch", on_click=_restore_backup)
+
+
 def render(view: str) -> None:
     """Render the selected ProjectFlow page."""
     _data()
-    st.caption("AUTOMATE INTERNATIONAL  ·  PROJECTFLOW DEMO")
+    st.caption("AUTOMATE INTERNATIONAL  ·  PROJECTFLOW")
     st.divider()
+    db_error = st.session_state.pop("projectflow_db_error", None)
+    if db_error:
+        st.error("Could not reach the database, so changes are not being saved right now. "
+                 f"Details: {db_error[:300]}")
+    elif not db.is_permanent():
+        st.warning("No permanent database is connected. Entries are saved to a temporary file that is "
+                   "erased when the app restarts. Add the database URL to the app's secrets to keep them.")
     notice = st.session_state.pop("projectflow_notice", None)
     if notice:
         st.success(notice)

@@ -1,6 +1,7 @@
 import hashlib
 import hmac
 import time
+from pathlib import Path
 
 import pandas as pd
 import streamlit as st
@@ -11,6 +12,8 @@ import project_control
 from search import BOT_NAME, load_materials, search
 
 st.set_page_config(page_title="Automate ProjectFlow", page_icon=":material/account_tree:", layout="wide")
+
+LOGO = Path(__file__).parent / "assets" / "automate_logo.png"
 
 
 # ---------- Small UI fixes ----------
@@ -105,24 +108,28 @@ def check_login() -> bool:
             return True
 
     users = configured_users()
-    st.subheader("Automate ProjectFlow")
-    st.caption("Project-to-delivery control · Demo workspace")
-    if not users:
-        st.error("Login is not configured. Add authorized accounts under [users] in Streamlit Secrets.")
-        return False
-    with st.form("login"):
-        username = st.text_input("Username")
-        password = st.text_input("Password", type="password")
-        submitted = st.form_submit_button("Login", type="primary")
-    if submitted:
-        expected = users.get(username.strip())
-        if expected and hmac.compare_digest(password, str(expected)):
-            ss.user = username.strip()
-            ss.pop("logged_out", None)
-            ss.new_login = True
-            st.rerun()
-        else:
-            st.error("Incorrect username or password.")
+    st.space("large")
+    with st.container(horizontal_alignment="center"):
+        with st.container(width=420, border=True):
+            st.image(str(LOGO), width=220)
+            st.subheader("ProjectFlow")
+            st.caption("Inquiry-to-delivery project control")
+            if not users:
+                st.error("Login is not configured. Add authorized accounts under [users] in Streamlit Secrets.")
+                return False
+            with st.form("login", border=False):
+                username = st.text_input("Username")
+                password = st.text_input("Password", type="password")
+                submitted = st.form_submit_button("Login", type="primary", width="stretch")
+            if submitted:
+                expected = users.get(username.strip())
+                if expected and hmac.compare_digest(password, str(expected)):
+                    ss.user = username.strip()
+                    ss.pop("logged_out", None)
+                    ss.new_login = True
+                    st.rerun()
+                else:
+                    st.error("Incorrect username or password.")
     return False
 
 
@@ -195,9 +202,10 @@ def answer(prompt: str, materials: pd.DataFrame) -> dict:
 
 
 # ---------- Workspace navigation ----------
+project_control.sync()  # save this session's changes and load the latest entries from the database
+st.logo(str(LOGO), size="large")
 with st.sidebar:
-    st.markdown("## AUTOMATE")
-    st.caption("ProjectFlow · Demo")
+    st.caption("ProjectFlow")
     st.write(f"Logged in as **{st.session_state.user}**")
     page = st.radio(
         "Workspace",
@@ -218,6 +226,7 @@ with st.sidebar:
     if page == "Store Assistant" and st.button("Clear chat"):
         st.session_state.messages = []
         st.rerun()
+    project_control.backup_controls()
     st.button("Logout", on_click=logout)
 
 if page == "Store Assistant":
