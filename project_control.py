@@ -56,9 +56,24 @@ _PAKISTAN_CLIENTS = [
 ]
 
 _HEALTH_OPTIONS = ["On track", "Needs attention", "At risk"]
+_INQUIRY_NATURE = [
+    "Turnkey project (design, supply, install, commission)",
+    "Supply only",
+    "Supply & installation",
+    "Design & engineering",
+    "Automation / PLC-SCADA",
+    "Electrical panels",
+    "Retrofit / upgrade",
+    "Inspection & testing",
+    "Maintenance / AMC",
+    "Service call / troubleshooting",
+    "Consultancy",
+    "Spare parts",
+]
 _COMMENT_FIELDS = [
     ("project", "Project"),
     ("customer", "Customer"),
+    ("nature", "Nature of inquiry"),
     ("stage", "Stage"),
     ("progress", "Progress"),
     ("target_delivery", "Target delivery"),
@@ -200,6 +215,7 @@ def _add_project_row() -> None:
             "id": _next_project_id(),
             "project": "",
             "customer": "",
+            "nature": "",
             "stage": _PROJECT_STAGES[0],
             "progress": 0,
             "target_delivery": date.today(),
@@ -210,16 +226,41 @@ def _add_project_row() -> None:
     )
 
 
+_ROW_FIELDS = ["project", "customer", "nature", "stage", "progress", "target_delivery", "health"]
+
+
+def _editing() -> set:
+    return st.session_state.setdefault("projectflow_editing", set())
+
+
+def _clear_row_widgets(project_id: int) -> None:
+    """Forget a row's edit widgets so the next edit starts from the saved values."""
+    names = [*_ROW_FIELDS, *(f"comment_{field}" for field, _ in _COMMENT_FIELDS), "comment_new_field", "comment_new_text"]
+    for name in names:
+        st.session_state.pop(_field_key(project_id, name), None)
+
+
+def _start_edit(project_id: int) -> None:
+    _clear_row_widgets(project_id)
+    _editing().add(project_id)
+
+
+def _cancel_edit(project_id: int) -> None:
+    _clear_row_widgets(project_id)
+    _editing().discard(project_id)
+
+
 def _draft_values(project_id: int) -> dict:
     """Current (possibly unsaved) values of a row's widgets."""
     get = lambda field: st.session_state.get(_field_key(project_id, field))
-    comments = {
-        field: str(get(f"comment_{field}") or "").strip()
-        for field, _ in _COMMENT_FIELDS
-    }
+    comments = {field: str(get(f"comment_{field}") or "").strip() for field, _ in _COMMENT_FIELDS}
+    new_field, new_text = get("comment_new_field"), str(get("comment_new_text") or "").strip()
+    if new_field and new_text:
+        comments[new_field] = new_text
     return {
         "project": str(get("project") or "").strip(),
         "customer": str(get("customer") or "").strip(),
+        "nature": str(get("nature") or "").strip(),
         "stage": str(get("stage") or "").strip(),
         "progress": get("progress"),
         "target_delivery": get("target_delivery"),
@@ -239,6 +280,8 @@ def _save_project_row(project_id: int) -> None:
         return
     row.update(draft)
     row["saved"] = True
+    _clear_row_widgets(project_id)
+    _editing().discard(project_id)
     st.session_state.projectflow_notice = f"{row['project']} saved."
     _log(f"Project saved · {row['project']} · {row['customer']}")
 
@@ -253,6 +296,7 @@ def _delete_project(project_id: int) -> None:
     data["lifecycle"].pop(project_id, None)
     data["design_items"] = [i for i in data["design_items"] if i["project_id"] != project_id]
     data["boq"] = [l for l in data["boq"] if l["project_id"] != project_id]
+    _editing().discard(project_id)
     st.session_state.projectflow_notice = f"{row['project'] or 'Blank project row'} deleted."
     if row.get("saved"):
         _log(f"Project deleted · {row['project']}")
@@ -262,7 +306,8 @@ def _with_current(options: list, current) -> list:
     return options if current in options or current in (None, "") else [*options, current]
 
 
-_ROW_WIDTHS = [2.6, 2.4, 2.2, 1.1, 1.6, 1.6, 1.9]
+_ROW_WIDTHS = [2.3, 2.1, 2.1, 2.0, 0.9, 1.4, 1.5, 2.2]
+_HEALTH_BADGES = {"On track": "green", "Needs attention": "orange", "At risk": "red"}
 
 
 def _merged_options(base: list[str], extra) -> list[str]:
@@ -272,9 +317,95 @@ def _merged_options(base: list[str], extra) -> list[str]:
 
 def _stored_values(row: dict) -> dict:
     stored = {k: row[k] for k in ("project", "customer", "stage", "progress", "health")}
+    stored["nature"] = row.get("nature", "")
     stored["target_delivery"] = _delivery_date(row["target_delivery"])
     stored["comments"] = row.get("comments", {})
     return stored
+
+
+def _comments_popover(row: dict, editing: bool) -> None:
+    pid = row["id"]
+    saved_comments = row.get("comments", {})
+    labels = dict(_COMMENT_FIELDS)
+    with st.popover(
+        str(len(saved_comments)) if saved_comments else "",
+        icon=":material/comment:",
+        help="Comments on this row",
+        key=f"project_{pid}_comments",
+    ):
+        st.markdown(f"**Comments · {row['project'] or 'New project'}**")
+        if not editing:
+            for field, text in saved_comments.items():
+                st.markdown(f"**{labels.get(field, field)}**")
+                st.write(text)
+            if not saved_comments:
+                st.caption("No comments yet.")
+            st.caption("Click the edit button on the row to add or change comments.")
+            return
+        for field, text in saved_comments.items():
+            st.text_area(labels.get(field, field), value=text, height=80, key=_field_key(pid, f"comment_{field}"),
+                         help="Clear the text and save to remove this comment.")
+        free = [field for field, _ in _COMMENT_FIELDS if field not in saved_comments]
+        if free:
+            st.markdown("**Add a comment**")
+            st.selectbox("On column", free, index=None, format_func=labels.get,
+                         placeholder="Choose a column", key=_field_key(pid, "comment_new_field"))
+            st.text_area("Comment", height=80, key=_field_key(pid, "comment_new_text"))
+        st.caption("Click save on the row to keep comments.")
+
+
+def _project_view_row(row: dict) -> None:
+    pid = row["id"]
+    cols = st.columns(_ROW_WIDTHS, vertical_alignment="center")
+    cols[0].markdown(f"**{row['project']}**")
+    cols[1].write(row["customer"])
+    cols[2].write(row.get("nature") or "—")
+    cols[3].write(row["stage"])
+    cols[4].write(f"{row['progress']}%")
+    cols[5].write(_delivery_date(row["target_delivery"]).strftime("%d %b %Y"))
+    cols[6].markdown(f":{_HEALTH_BADGES.get(row['health'], 'gray')}-badge[{row['health']}]")
+    with cols[7].container(horizontal=True, gap="small"):
+        _comments_popover(row, editing=False)
+        st.button("", icon=":material/edit:", key=f"project_{pid}_edit", help="Edit this project",
+                  on_click=_start_edit, args=(pid,))
+        st.button("", icon=":material/delete:", key=f"project_{pid}_delete", help="Delete this project",
+                  on_click=_delete_project, args=(pid,))
+
+
+def _project_edit_row(row: dict, project_names: list, customers: list, natures: list, stages: list) -> None:
+    pid = row["id"]
+    cols = st.columns(_ROW_WIDTHS, vertical_alignment="center")
+    common = {"label_visibility": "collapsed"}
+
+    def choice(col, label, options, current, placeholder, field):
+        options = _with_current(options, current)
+        col.selectbox(label, options, index=options.index(current) if current else None,
+                      placeholder=placeholder, accept_new_options=True, key=_field_key(pid, field), **common)
+
+    choice(cols[0], "Project", project_names, row["project"], "Select or type a project", "project")
+    choice(cols[1], "Customer", customers, row["customer"], "Select or type a customer", "customer")
+    choice(cols[2], "Nature of inquiry", natures, row.get("nature", ""), "Select or type", "nature")
+    choice(cols[3], "Stage", stages, row["stage"], "Select or type a stage", "stage")
+    progress_options = sorted(_with_current(_PROGRESS_OPTIONS, row["progress"]))
+    cols[4].selectbox("Progress", progress_options, index=progress_options.index(row["progress"]),
+                      format_func=lambda v: f"{v}%", key=_field_key(pid, "progress"), **common)
+    cols[5].date_input("Target delivery", _delivery_date(row["target_delivery"]), format="DD/MM/YYYY",
+                       key=_field_key(pid, "target_delivery"), **common)
+    cols[6].selectbox("Health", _HEALTH_OPTIONS,
+                      index=_HEALTH_OPTIONS.index(row["health"]) if row["health"] in _HEALTH_OPTIONS else 0,
+                      key=_field_key(pid, "health"), **common)
+    with cols[7].container(horizontal=True, gap="small"):
+        _comments_popover(row, editing=True)
+        dirty = not row["saved"] or _draft_values(pid) != _stored_values(row)
+        st.button("", icon=":material/save:", key=f"project_{pid}_save",
+                  help="Save changes" if dirty else "No unsaved changes",
+                  type="primary" if dirty else "secondary", on_click=_save_project_row, args=(pid,))
+        if row["saved"]:
+            st.button("", icon=":material/close:", key=f"project_{pid}_cancel", help="Cancel editing",
+                      on_click=_cancel_edit, args=(pid,))
+        else:
+            st.button("", icon=":material/delete:", key=f"project_{pid}_delete", help="Discard this new row",
+                      on_click=_delete_project, args=(pid,))
 
 
 def _project_editor_rows() -> None:
@@ -282,88 +413,24 @@ def _project_editor_rows() -> None:
     saved = [r for r in projects if r["saved"]]
     project_names = sorted({r["project"] for r in saved if r["project"]})
     customers = _merged_options(sorted(_PAKISTAN_CLIENTS), {r["customer"] for r in saved})
+    natures = _merged_options(_INQUIRY_NATURE, {r.get("nature", "") for r in saved})
     stages = _merged_options(_PROJECT_STAGES, {r["stage"] for r in saved})
 
     header = st.columns(_ROW_WIDTHS, vertical_alignment="bottom")
-    for col, label in zip(header, ["Project", "Customer", "Stage", "Progress", "Target delivery", "Health", ""]):
+    labels = ["Project", "Customer", "Nature of inquiry", "Stage", "Progress", "Target delivery", "Health", ""]
+    for col, label in zip(header, labels):
         col.markdown(f"**{label}**")
 
     if not projects:
         st.info("No projects yet. Use **Add new project** to create one.")
         return
 
+    editing = _editing()
     for row in projects:
-        pid = row["id"]
-        cols = st.columns(_ROW_WIDTHS, vertical_alignment="center")
-        common = {"label_visibility": "collapsed"}
-        name_options = _with_current(project_names, row["project"])
-        cols[0].selectbox(
-            "Project", name_options,
-            index=name_options.index(row["project"]) if row["project"] else None,
-            placeholder="Select or type a project",
-            accept_new_options=True, key=_field_key(pid, "project"), **common,
-        )
-        customer_options = _with_current(customers, row["customer"])
-        cols[1].selectbox(
-            "Customer", customer_options,
-            index=customer_options.index(row["customer"]) if row["customer"] else None,
-            placeholder="Select or type a customer",
-            accept_new_options=True, key=_field_key(pid, "customer"), **common,
-        )
-        stage_options = _with_current(stages, row["stage"])
-        cols[2].selectbox(
-            "Stage", stage_options,
-            index=stage_options.index(row["stage"]) if row["stage"] else None,
-            placeholder="Select or type a stage",
-            accept_new_options=True, key=_field_key(pid, "stage"), **common,
-        )
-        progress_options = sorted(_with_current(_PROGRESS_OPTIONS, row["progress"]))
-        cols[3].selectbox(
-            "Progress", progress_options,
-            index=progress_options.index(row["progress"]),
-            format_func=lambda v: f"{v}%",
-            key=_field_key(pid, "progress"), **common,
-        )
-        cols[4].date_input(
-            "Target delivery", _delivery_date(row["target_delivery"]),
-            format="DD/MM/YYYY", key=_field_key(pid, "target_delivery"), **common,
-        )
-        cols[5].selectbox(
-            "Health", _HEALTH_OPTIONS,
-            index=_HEALTH_OPTIONS.index(row["health"]) if row["health"] in _HEALTH_OPTIONS else 0,
-            key=_field_key(pid, "health"), **common,
-        )
-
-        saved_comments = row.get("comments", {})
-        with cols[6].container(horizontal=True, gap="small"):
-            with st.popover(
-                str(len(saved_comments)) if saved_comments else "",
-                icon=":material/comment:",
-                help="Comments on this row",
-                key=f"project_{pid}_comments",
-            ):
-                st.markdown(f"**Comments · {row['project'] or 'New project'}**")
-                st.caption("Add a note against any column. Click save on the row to keep them.")
-                for field, label in _COMMENT_FIELDS:
-                    st.text_area(
-                        label,
-                        value=saved_comments.get(field, ""),
-                        height=68,
-                        placeholder=f"Comment on {label.lower()} (optional)",
-                        key=_field_key(pid, f"comment_{field}"),
-                    )
-            dirty = not row["saved"] or _draft_values(pid) != _stored_values(row)
-            st.button(
-                "", icon=":material/save:", key=f"project_{pid}_save",
-                help="Save changes" if dirty else "No unsaved changes",
-                type="primary" if dirty else "secondary",
-                on_click=_save_project_row, args=(pid,),
-            )
-            st.button(
-                "", icon=":material/delete:", key=f"project_{pid}_delete",
-                help="Delete this project",
-                on_click=_delete_project, args=(pid,),
-            )
+        if not row["saved"] or row["id"] in editing:
+            _project_edit_row(row, project_names, customers, natures, stages)
+        else:
+            _project_view_row(row)
 
 
 def _comment_summary(comments: dict) -> str:
@@ -376,6 +443,7 @@ def _project_status_table() -> None:
         {
             "Project": project["project"],
             "Customer": project["customer"],
+            "Nature of inquiry": project.get("nature") or "—",
             "Stage": project["stage"],
             "Progress": f"{project['progress']}%",
             "Target delivery": _delivery_date(project["target_delivery"]).strftime("%d %b %Y"),
@@ -542,8 +610,8 @@ def _projects() -> None:
             )
     st.write("Track customer orders, project stage, accountable owners, and delivery health.")
     _project_editor_rows()
-    st.caption("Pick a value from each dropdown, or type a new project, customer or stage. "
-               "Use the comment icon to add notes against any column, then click save to keep the row.")
+    st.caption("Click the edit button to change a project. In edit mode, pick from each dropdown or type a new "
+               "value, add comments with the comment button, then click save.")
 
 
 # ---------------------------------------------------------------------------
