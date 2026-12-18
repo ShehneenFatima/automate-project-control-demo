@@ -863,6 +863,42 @@ def _field_widget(spec: tuple, current, key: str, project_id: int):
     return st.selectbox(label, options, index=options.index(current) if current in options else 0, key=key)
 
 
+def _stage_editing() -> set:
+    return st.session_state.setdefault("projectflow_stage_editing", set())
+
+
+def _stage_value_text(spec: tuple, value) -> str:
+    kind = spec[2]
+    if kind == "money":
+        return _money(value)
+    if kind == "percent":
+        return f"{value:g}%"
+    return str(value)
+
+
+def _stage_details(record: dict, date_label: str, person_label: str, fields: list) -> None:
+    """Saved values of a stage, read-only."""
+    items = [("Status", record.get("status", "Not started"))]
+    if record.get("date"):
+        items.append((date_label, record["date"].strftime("%d %b %Y")))
+    if record.get("person"):
+        items.append((person_label, record["person"]))
+    for spec in fields:
+        value = record.get(spec[0])
+        if value not in (None, "", 0, 0.0):
+            items.append((spec[1], _stage_value_text(spec, value)))
+    cols = st.columns(3)
+    for index, (label, value) in enumerate(items):
+        with cols[index % 3]:
+            st.caption(label)
+            st.write(value)
+    if record.get("notes"):
+        st.caption("Notes")
+        st.write(record["notes"])
+    if len(items) == 1 and not record.get("notes"):
+        st.caption("Nothing recorded for this stage yet.")
+
+
 def _stage_form(project: dict, key: str, title: str, date_label: str, person_label: str, fields: list) -> None:
     pid = project["id"]
     record = _stage(pid, key)
@@ -883,7 +919,13 @@ def _stage_form(project: dict, key: str, title: str, date_label: str, person_lab
         values = {spec[0]: _field_widget(spec, record.get(spec[0]), k(spec[0]), pid) for spec in fields}
         notes = st.text_area("Notes", value=record.get("notes", ""), height=80, key=k("notes")).strip()
         uploads = st.file_uploader("Attach files from PC", accept_multiple_files=True, key=k("files"))
-        submitted = st.form_submit_button("Save stage", type="primary")
+        with st.container(horizontal=True):
+            submitted = st.form_submit_button("Save stage", type="primary", icon=":material/save:")
+            cancelled = st.form_submit_button("Cancel", icon=":material/close:")
+    if cancelled:
+        _stage_editing().discard((pid, key))
+        _reset_form(form)
+        st.rerun()
     if submitted:
         if status == "Done" and key == "boq_approval" and not person:
             st.error("Enter who approved the BOQ before marking it done.")
@@ -891,6 +933,7 @@ def _stage_form(project: dict, key: str, title: str, date_label: str, person_lab
         record.update(status=status, date=when, person=person, notes=notes, **values)
         record.setdefault("attachments", []).extend(_files_from_upload(uploads))
         _reset_form(form)
+        _stage_editing().discard((pid, key))
         _sync_project_progress(pid)
         _notify(f"{project['project']} · {title} · {status.lower()}")
 
@@ -950,6 +993,29 @@ def _tracker() -> None:
                       _money(po["po_value"]) if po.get("po_value") else None, delta_color="off")
     st.progress(closed / len(_LIFECYCLE), text=f"{closed} of {len(_LIFECYCLE)} stages closed")
 
+    with st.expander("Summary", icon=":material/table_chart:"):
+        _tracker_summary_table(pid, statuses)
+
+    st.subheader("Stages")
+    editing = _stage_editing()
+    for number, (key, title, date_label, person_label, fields) in enumerate(_LIFECYCLE, start=1):
+        status = statuses[key]
+        with st.expander(f"{number}. {title}  —  {status}", icon=_STATUS_ICONS[status],
+                         expanded=title == current):
+            _stage_summary(project, key)
+            if key == "site_visits":
+                _site_visits(project)
+            record = _lifecycle(pid).get(key, {})
+            _attachment_list(record.get("attachments", []), f"stage_{pid}_{key}")
+            if (pid, key) in editing:
+                _stage_form(project, key, title, date_label, person_label, fields)
+            else:
+                _stage_details(record, date_label, person_label, fields)
+                st.button("Edit stage", icon=":material/edit:", key=f"stage_edit_{pid}_{key}",
+                          on_click=editing.add, args=((pid, key),))
+
+
+def _tracker_summary_table(pid: int, statuses: dict) -> None:
     st.dataframe(
         pd.DataFrame(
             [
@@ -967,17 +1033,6 @@ def _tracker() -> None:
         hide_index=True,
         width="stretch",
     )
-
-    st.subheader("Stages")
-    for number, (key, title, date_label, person_label, fields) in enumerate(_LIFECYCLE, start=1):
-        status = statuses[key]
-        with st.expander(f"{number}. {title}  —  {status}", icon=_STATUS_ICONS[status],
-                         expanded=title == current):
-            _stage_summary(project, key)
-            if key == "site_visits":
-                _site_visits(project)
-            _attachment_list(_lifecycle(pid).get(key, {}).get("attachments", []), f"stage_{pid}_{key}")
-            _stage_form(project, key, title, date_label, person_label, fields)
 
 
 # ---------------------------------------------------------------------------
