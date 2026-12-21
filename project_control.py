@@ -1489,7 +1489,11 @@ def _delete_design_item(item_id: int) -> None:
         for line in _data()["boq"]:
             if line.get("design_item_id") == item_id:
                 line["design_item_id"] = None
+        for file in item.get("attachments", []):
+            if file.get("id"):
+                db.delete_attachment(file["id"])
         st.session_state.projectflow_notice = f"Design item deleted · {item['name']}"
+        _save_changes()
 
 
 def _design() -> None:
@@ -1502,10 +1506,40 @@ def _design() -> None:
     pid = project["id"]
     disciplines = _merged_options(_DISCIPLINES, {item["discipline"] for item in _data()["design_items"]})
 
+    items = _design_items(pid)
+    st.subheader(f"Design items ({len(items)})")
+    if not items:
+        st.info("No design items for this project yet.")
+    for item in items:
+        lines = [line for line in _data()["boq"] if line.get("design_item_id") == item["id"]]
+        with st.container(border=True):
+            with st.container(horizontal=True, vertical_alignment="center"):
+                with st.container(width="stretch"):
+                    st.markdown(f"**{item['name']}** · {item['discipline']} · :blue-badge[{item['status']}]")
+                if st.button("Edit", icon=":material/edit:", key=f"design_edit_{item['id']}"):
+                    _edit_design_item(item["id"])
+                with st.popover("Delete", icon=":material/delete:", key=f"design_delete_{item['id']}"):
+                    st.write(f"Delete **{item['name']}** and its drawings? This can't be undone.")
+                    st.button("Yes, delete", type="primary", icon=":material/delete:",
+                              key=f"design_confirm_{item['id']}", on_click=_delete_design_item, args=(item["id"],))
+            details = [f"Lead: **{item['lead']}**"]
+            if item["revision"]:
+                details.append(f"Drawing / rev: **{item['revision']}**")
+            details.append(f"BOQ lines: **{len(lines)}** ({_money(sum(l['qty'] * l['rate'] for l in lines))})")
+            st.caption(" · ".join(details))
+            if item["description"]:
+                st.write(item["description"])
+            _attachment_list(item["attachments"], f"design_{item['id']}")
+
     form = f"design_item_{pid}"
+    adding = st.session_state.setdefault("projectflow_adding_design", set())
+    if pid not in adding:
+        st.button("Add a design item", icon=":material/add:", type="primary", key=f"{form}_open",
+                  on_click=adding.add, args=(pid,))
+        return
     version = _form_version(form)
     with st.form(f"{form}_{version}"):
-        st.subheader("Add a design item")
+        st.markdown("**New design item**")
         cols = st.columns(2)
         discipline = cols[0].selectbox("Type", disciplines, index=None, placeholder="Select or type a type",
                                        accept_new_options=True, key=f"{form}_type_{version}")
@@ -1518,7 +1552,13 @@ def _design() -> None:
         status = cols[2].selectbox("Review status", _DESIGN_STATUS, key=f"{form}_status_{version}")
         uploads = st.file_uploader("Attach drawings / files from PC", accept_multiple_files=True,
                                    key=f"{form}_files_{version}")
-        submitted = st.form_submit_button("Add design item", type="primary")
+        with st.container(horizontal=True):
+            submitted = st.form_submit_button("Save design item", type="primary", icon=":material/save:")
+            closed = st.form_submit_button("Close", icon=":material/close:")
+    if closed:
+        adding.discard(pid)
+        _reset_form(form)
+        st.rerun()
     if submitted:
         if not discipline or not name or not lead:
             st.error("Enter the type, the design item and its lead.")
@@ -1536,32 +1576,9 @@ def _design() -> None:
                     "attachments": _files_from_upload(uploads),
                 }
             )
+            adding.discard(pid)
             _reset_form(form)
             _notify(f"{project['project']} · design item added · {name}")
-
-    items = _design_items(pid)
-    st.subheader("Design items")
-    if not items:
-        st.info("No design items for this project yet.")
-        return
-    for item in items:
-        lines = [line for line in _data()["boq"] if line.get("design_item_id") == item["id"]]
-        with st.container(border=True):
-            head, edit_col, delete_col = st.columns([12, 1, 1], vertical_alignment="center")
-            head.markdown(f"**{item['name']}** · {item['discipline']} · :blue-badge[{item['status']}]")
-            if edit_col.button("", icon=":material/edit:", help="Edit this design item", type="tertiary",
-                               key=f"design_edit_{item['id']}"):
-                _edit_design_item(item["id"])
-            delete_col.button("", icon=":material/delete:", help="Delete this design item", type="tertiary",
-                              key=f"design_delete_{item['id']}", on_click=_delete_design_item, args=(item["id"],))
-            details = [f"Lead: **{item['lead']}**"]
-            if item["revision"]:
-                details.append(f"Drawing / rev: **{item['revision']}**")
-            details.append(f"BOQ lines: **{len(lines)}** ({_money(sum(l['qty'] * l['rate'] for l in lines))})")
-            st.caption(" · ".join(details))
-            if item["description"]:
-                st.write(item["description"])
-            _attachment_list(item["attachments"], f"design_{item['id']}")
 
 
 # ---------------------------------------------------------------------------
