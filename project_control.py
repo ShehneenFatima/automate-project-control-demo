@@ -177,14 +177,32 @@ def _two_phase_layout(data: dict) -> None:
     """Once per project: fit stages saved before the tracker was split at the PO into the new layout."""
     for row in data["projects"]:
         stages = data["lifecycle"].setdefault(row["id"], {})
-        if stages.get("_layout", 0) >= 3:
+        if stages.get("_layout", 0) >= 4:
             continue
-        if stages.get("_layout") != 2:
+        if stages.get("_layout", 0) < 2:
             _split_at_po(row["id"], stages)
-        _merge_procurement_into_pr(stages)
-        stages["_layout"] = 3
+        if stages.get("_layout", 0) < 3:
+            _merge_procurement_into_pr(stages)
+        _merge_delivery_stages(stages)
+        stages["_layout"] = 4
         _visits_started(row["id"])
         _sync_project_progress(row["id"])
+
+
+def _merge_delivery_stages(stages: dict) -> None:
+    """Delivery & testing and Handover & client acceptance became one stage."""
+    old = stages.pop("delivery_testing", None)
+    if not old:
+        return
+    handover = stages.setdefault("delivery", {})
+    if handover.get("status", "Not started") == "Not started" and old.get("status"):
+        handover["status"] = old["status"]
+    for field in ("date", "person", "approved_by"):
+        if old.get(field) and not handover.get(field):
+            handover[field] = old[field]
+    if old.get("notes"):
+        handover["notes"] = "\n".join(n for n in (handover.get("notes", ""), f"Delivery & testing: {old['notes']}") if n)
+    handover.setdefault("attachments", []).extend(old.get("attachments", []))
 
 
 def _merge_procurement_into_pr(stages: dict) -> None:
@@ -220,9 +238,7 @@ def _split_at_po(project_id: int, stages: dict) -> None:
         if quote_started and not has_survey and "site_survey" not in stages:
             stages["site_survey"] = {"status": "Not applicable",
                                      "notes": "No survey visit recorded before the PO (set automatically)."}
-        old_delivery = stages.get("delivery", {}).get("status", "Not started")
-        if "delivery_testing" not in stages and old_delivery != "Not started":
-            stages["delivery_testing"] = {"status": old_delivery}
+
 
 
 def _merge_old_boq_approval(data: dict) -> None:
@@ -1080,8 +1096,7 @@ _LIFECYCLE = [
     ]),
     ("detailed_design", "Detailed design", "Date", "Prepared by", []),
     ("site_visits", "Site visits", "Date", "Responsible", []),
-    ("delivery_testing", "Delivery & testing", "Date", "Responsible", []),
-    ("delivery", "Handover & client acceptance", "Handover date", "Handed over by", [
+    ("delivery", "Delivery, testing & handover", "Handover date", "Handed over by", [
         ("received_by", "Received by (customer)", "text"),
         ("acceptance", "Customer acceptance", "select", ["Pending", "Accepted", "Accepted with remarks", "Rejected"]),
     ]),
@@ -1095,7 +1110,7 @@ for _key, _title, _date_label, _person_label, _fields in _LIFECYCLE:
         _fields.insert(0, ("approved_by", "Approved by", "text"))
 
 _PHASE_1 = ["inquiry", "site_survey", "architecture", "boq", "drawings", "cost_sheet", "margin", "submission", "po"]
-_PHASE_2 = ["budget", "detailed_design", "site_visits", "delivery_testing", "delivery"]
+_PHASE_2 = ["budget", "detailed_design", "site_visits", "delivery"]
 _PHASES = [("Phase 1 · Inquiry to PO", _PHASE_1), ("Phase 2 · Project execution (after PO)", _PHASE_2)]
 assert [key for key, *_ in _LIFECYCLE] == _PHASE_1 + _PHASE_2
 _STAGE_TITLES = {key: title for key, title, *_ in _LIFECYCLE}
@@ -1449,7 +1464,7 @@ def _stage_summary(project: dict, key: str) -> None:
         approved = sum(item["status"] == "Approved" for item in items)
         st.caption(f"Design items: **{len(items)}** · approved **{approved}** · manage them on **Design & reviews**. "
                    "Mark this stage *Not applicable* if the design was finished before the PO.")
-    elif key == "delivery_testing":
+    elif key == "delivery":
         rows = _deliveries(pid)
         done = sum(r["result"] in {"Completed / passed", "Accepted by client"} for r in rows)
         issues = sum(r["result"] in {"Issues found", "Rejected"} for r in rows)
@@ -2177,12 +2192,12 @@ def _delivery_testing() -> None:
     stage = _lifecycle(pid).get("delivery", {})
 
     cols = st.columns(4)
-    cols[0].metric("Delivery & testing stage", _stage_status(pid, "delivery_testing"))
+    cols[0].metric("Delivery stage", _stage_status(pid, "delivery"))
     cols[1].metric("Client acceptance", stage.get("acceptance") or "Pending")
     cols[2].metric("Completed / passed", str(sum(r["result"] in {"Completed / passed", "Accepted by client"} for r in rows)))
     cols[3].metric("Open issues", str(sum(r["result"] in {"Issues found", "Rejected"} for r in rows)))
     st.caption("Delivery stage and client acceptance are set in the **Inquiry tracker** "
-               "(Phase 2 · Handover & client acceptance).")
+               "(Phase 2 · Delivery, testing & handover).")
 
     st.subheader(f"Delivery & testing log ({len(rows)})")
     if not rows:
