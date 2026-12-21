@@ -177,8 +177,38 @@ def _two_phase_layout(data: dict) -> None:
     """Once per project: fit stages saved before the tracker was split at the PO into the new layout."""
     for row in data["projects"]:
         stages = data["lifecycle"].setdefault(row["id"], {})
-        if stages.get("_layout") == 2:
+        if stages.get("_layout", 0) >= 3:
             continue
+        if stages.get("_layout") != 2:
+            _split_at_po(row["id"], stages)
+        _merge_procurement_into_pr(stages)
+        stages["_layout"] = 3
+        _visits_started(row["id"])
+        _sync_project_progress(row["id"])
+
+
+def _merge_procurement_into_pr(stages: dict) -> None:
+    """Budget approval and Procurement became one stage: Purchase request (PR)."""
+    old = stages.pop("procurement", None)
+    if not old:
+        return
+    pr = stages.setdefault("budget", {})
+    if pr.get("status", "Not started") == "Not started" and old.get("status"):
+        pr["status"] = old["status"]
+    if old.get("date") and not pr.get("date"):
+        pr["date"] = old["date"]
+    if old.get("approved_by") and not pr.get("person"):  # in the PR stage "Approved by" is the main person
+        pr["person"] = old["approved_by"]
+    if old.get("person") and not pr.get("requested_by"):
+        pr["requested_by"] = old["person"]
+    if old.get("notes"):
+        pr["notes"] = "\n".join(n for n in (pr.get("notes", ""), f"Procurement: {old['notes']}") if n)
+    pr.setdefault("attachments", []).extend(old.get("attachments", []))
+
+
+def _split_at_po(project_id: int, stages: dict) -> None:
+    """Stages saved before the tracker was split at the PO."""
+    if stages:
         execution_started = any(stages.get(k, {}).get("status", "Not started") != "Not started"
                                 for k in ("budget", "procurement", "site_visits", "delivery"))
         if execution_started and "detailed_design" not in stages:
@@ -186,16 +216,13 @@ def _two_phase_layout(data: dict) -> None:
                                          "notes": "Design was completed before the PO (set automatically)."}
         quote_started = any(stages.get(k, {}).get("status", "Not started") != "Not started"
                             for k in ("boq", "drawings", "cost_sheet", "margin", "submission", "po"))
-        has_survey = any(_visit_phase(row["id"], v) == "Before PO" for v in stages.get("site_visits", {}).get("visits", []))
+        has_survey = any(_visit_phase(project_id, v) == "Before PO" for v in stages.get("site_visits", {}).get("visits", []))
         if quote_started and not has_survey and "site_survey" not in stages:
             stages["site_survey"] = {"status": "Not applicable",
                                      "notes": "No survey visit recorded before the PO (set automatically)."}
         old_delivery = stages.get("delivery", {}).get("status", "Not started")
         if "delivery_testing" not in stages and old_delivery != "Not started":
             stages["delivery_testing"] = {"status": old_delivery}
-        stages["_layout"] = 2
-        _visits_started(row["id"])
-        _sync_project_progress(row["id"])
 
 
 def _merge_old_boq_approval(data: dict) -> None:
@@ -1045,11 +1072,13 @@ _LIFECYCLE = [
         ("po_value", "PO value (PKR)", "money"),
     ]),
     # ---- Phase 2: project execution (after the PO) ----
-    ("budget", "Budget approval", "Approval date", "Approved by", [
+    # Purchase request: budget approval (by the CEO) and procurement in one stage
+    ("budget", "Purchase request (PR)", "Approved on", "Approved by", [
+        ("pr_number", "PR number", "text"),
+        ("requested_by", "Requested by", "text"),
         ("budget_amount", "Approved budget (PKR)", "money"),
     ]),
     ("detailed_design", "Detailed design", "Date", "Prepared by", []),
-    ("procurement", "Procurement", "Date", "Responsible", []),
     ("site_visits", "Site visits", "Date", "Responsible", []),
     ("delivery_testing", "Delivery & testing", "Date", "Responsible", []),
     ("delivery", "Handover & client acceptance", "Handover date", "Handed over by", [
@@ -1066,7 +1095,7 @@ for _key, _title, _date_label, _person_label, _fields in _LIFECYCLE:
         _fields.insert(0, ("approved_by", "Approved by", "text"))
 
 _PHASE_1 = ["inquiry", "site_survey", "architecture", "boq", "drawings", "cost_sheet", "margin", "submission", "po"]
-_PHASE_2 = ["budget", "detailed_design", "procurement", "site_visits", "delivery_testing", "delivery"]
+_PHASE_2 = ["budget", "detailed_design", "site_visits", "delivery_testing", "delivery"]
 _PHASES = [("Phase 1 · Inquiry to PO", _PHASE_1), ("Phase 2 · Project execution (after PO)", _PHASE_2)]
 assert [key for key, *_ in _LIFECYCLE] == _PHASE_1 + _PHASE_2
 _STAGE_TITLES = {key: title for key, title, *_ in _LIFECYCLE}
@@ -1410,10 +1439,11 @@ def _stage_summary(project: dict, key: str) -> None:
                    f"**{_money(_actual_cost(pid))}** · manage them on **Procurement**.")
     elif key == "budget":
         budget = float(_stage(pid, "budget").get("budget_amount") or 0)
+        spent = _actual_cost(pid)
+        text = f"Spent so far **{_money(spent)}** across **{len(_expenses(pid))}** cost entries"
         if budget:
-            spent = _actual_cost(pid)
-            st.caption(f"Approved budget **{_money(budget)}** · spent so far **{_money(spent)}** "
-                       f"({spent / budget * 100:.0f}%)")
+            text += f" · **{spent / budget * 100:.0f}%** of the approved budget **{_money(budget)}**"
+        st.caption(text + " · record what is bought on the **Procurement** page.")
     elif key == "detailed_design":
         items = _design_items(pid)
         approved = sum(item["status"] == "Approved" for item in items)
