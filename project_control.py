@@ -1565,6 +1565,7 @@ def _delete_boq_line(line_id: int) -> None:
     if line:
         lines.remove(line)
         st.session_state.projectflow_notice = f"BOQ line removed · {line['description']}"
+        _save_changes()
 
 
 def _boq() -> None:
@@ -1587,9 +1588,19 @@ def _boq() -> None:
     if not approver:
         st.caption("Record who approved the BOQ in the **Inquiry tracker** (stage 3, BOQ → Approved by).")
 
+    record = _stage(pid, "boq")
+    files = record.setdefault("attachments", [])
+    if files:
+        st.subheader(f"BOQ files ({len(files)})")
+        _attachment_list(files, f"stage_{pid}_boq")
     if lines:
+        st.subheader(f"BOQ lines ({len(lines)})")
+        widths = [3, 2.2, 1, 0.8, 1.3, 1.4, 0.5, 0.5]
+        header = st.columns(widths, vertical_alignment="bottom")
+        for col, label in zip(header, ["Item", "Category / design item", "Qty", "Unit", "Rate", "Amount"]):
+            col.caption(label)
         for line in lines:
-            cols = st.columns([3, 2.2, 1, 0.8, 1.3, 1.4, 0.5, 0.5], vertical_alignment="center")
+            cols = st.columns(widths, vertical_alignment="center")
             item = items.get(line.get("design_item_id"))
             cols[0].markdown(f"**{line['description']}**" + (f"  \n{line['make']}" if line["make"] else ""))
             cols[1].caption(f"{line['category']}" + (f" · {item['name']}" if item else ""))
@@ -1600,15 +1611,55 @@ def _boq() -> None:
             if cols[6].button("", icon=":material/edit:", help="Edit this line", type="tertiary",
                               key=f"boq_edit_{line['id']}"):
                 _edit_boq_line(line["id"])
-            cols[7].button("", icon=":material/delete:", help="Remove this line", type="tertiary",
-                           key=f"boq_delete_{line['id']}", on_click=_delete_boq_line, args=(line["id"],))
-    else:
-        st.info("No BOQ lines for this project yet.")
+            with cols[7].popover("", icon=":material/delete:", help="Delete this line", type="tertiary",
+                                 key=f"boq_delete_{line['id']}"):
+                st.write(f"Delete **{line['description']}**?")
+                st.button("Yes, delete", type="primary", icon=":material/delete:", key=f"boq_confirm_{line['id']}",
+                          on_click=_delete_boq_line, args=(line["id"],))
+    if not files and not lines:
+        st.info("No BOQ yet. Upload the BOQ file (PDF / Excel) or add BOQ lines.")
 
+    if files and not lines:
+        _boq_total_form(project, record)
+
+    open_forms = st.session_state.setdefault("projectflow_boq_open", {})
+    current = open_forms.get(pid)
+    if current is None:
+        with st.container(horizontal=True):
+            if not files:
+                st.button("Add BOQ line", icon=":material/add:", type="primary", key=f"boq_open_line_{pid}",
+                          on_click=open_forms.__setitem__, args=(pid, "line"))
+            st.button("Upload BOQ file", icon=":material/upload:", key=f"boq_open_files_{pid}",
+                      on_click=open_forms.__setitem__, args=(pid, "files"))
+        return
+    if current == "line" and not files:
+        _boq_line_form(project, items, open_forms)
+    else:
+        _boq_files_form(project, record, open_forms)
+
+
+def _boq_total_form(project: dict, record: dict) -> None:
+    pid = project["id"]
+    form = f"boq_total_{pid}"
+    version = _form_version(form)
+    with st.form(f"{form}_{version}"):
+        st.markdown("**BOQ total from the uploaded file**")
+        cols = st.columns([3, 1], vertical_alignment="bottom")
+        total = cols[0].number_input("BOQ total (PKR)", min_value=0.0, step=10000.0, format="%.0f",
+                                     value=float(record.get("boq_total") or 0), key=f"{form}_value_{version}")
+        saved = cols[1].form_submit_button("Save total", type="primary", icon=":material/save:")
+    if saved:
+        record["boq_total"] = total
+        _reset_form(form)
+        _notify(f"{project['project']} · BOQ total {_money(total)}")
+
+
+def _boq_line_form(project: dict, items: dict, open_forms: dict) -> None:
+    pid = project["id"]
     form = f"boq_line_{pid}"
     version = _form_version(form)
     with st.form(f"{form}_{version}"):
-        st.subheader("Add a BOQ line")
+        st.markdown("**New BOQ line**")
         cols = st.columns(2)
         design_id = cols[0].selectbox("Design item", list(items), index=None,
                                       format_func=lambda i: f"{items[i]['name']} · {items[i]['discipline']}",
@@ -1623,40 +1674,58 @@ def _boq() -> None:
         qty = cols[0].number_input("Quantity", min_value=0.0, value=1.0, step=1.0, key=f"{form}_qty_{version}")
         unit = cols[1].selectbox("Unit", _UNITS, accept_new_options=True, key=f"{form}_unit_{version}")
         rate = cols[2].number_input("Unit rate (PKR)", min_value=0.0, step=100.0, key=f"{form}_rate_{version}")
-        submitted = st.form_submit_button("Add line", type="primary")
+        with st.container(horizontal=True):
+            submitted = st.form_submit_button("Save line", type="primary", icon=":material/save:")
+            closed = st.form_submit_button("Close", icon=":material/close:")
+    if closed:
+        open_forms.pop(pid, None)
+        _reset_form(form)
+        st.rerun()
     if submitted:
         if not description or qty <= 0:
             st.error("Enter the item description and a quantity above zero.")
-        else:
-            if not category and design_id:
-                category = items[design_id]["discipline"]
-            _data()["boq"].append(
-                {
-                    "id": max((l["id"] for l in _data()["boq"]), default=0) + 1,
-                    "project_id": pid,
-                    "design_item_id": design_id,
-                    "category": (category or "Other").strip(),
-                    "description": description,
-                    "make": make,
-                    "qty": qty,
-                    "unit": unit or "Nos",
-                    "rate": rate,
-                }
-            )
-            _reset_form(form)
-            _notify(f"{project['project']} · BOQ line added · {description}")
+            return
+        if not category and design_id:
+            category = items[design_id]["discipline"]
+        _data()["boq"].append(
+            {
+                "id": max((l["id"] for l in _data()["boq"]), default=0) + 1,
+                "project_id": pid,
+                "design_item_id": design_id,
+                "category": (category or "Other").strip(),
+                "description": description,
+                "make": make,
+                "qty": qty,
+                "unit": unit or "Nos",
+                "rate": rate,
+            }
+        )
+        open_forms.pop(pid, None)
+        _reset_form(form)
+        _notify(f"{project['project']} · BOQ line added · {description}")
 
-    st.subheader("BOQ files")
-    record = _stage(pid, "boq")
-    _attachment_list(record.setdefault("attachments", []), f"stage_{pid}_boq")
+
+def _boq_files_form(project: dict, record: dict, open_forms: dict) -> None:
+    pid = project["id"]
     form = f"boq_files_{pid}"
     version = _form_version(form)
     with st.form(f"{form}_{version}"):
-        uploads = st.file_uploader("Attach BOQ files from PC (Excel, PDF…)", accept_multiple_files=True,
+        st.markdown("**Upload BOQ file**")
+        uploads = st.file_uploader("BOQ files from PC (PDF, Excel…)", accept_multiple_files=True,
                                    key=f"{form}_files_{version}")
-        submitted = st.form_submit_button("Upload")
-    if submitted and uploads:
-        record["attachments"].extend(_files_from_upload(uploads))
+        with st.container(horizontal=True):
+            submitted = st.form_submit_button("Save files", type="primary", icon=":material/save:")
+            closed = st.form_submit_button("Close", icon=":material/close:")
+    if closed:
+        open_forms.pop(pid, None)
+        _reset_form(form)
+        st.rerun()
+    if submitted:
+        if not uploads:
+            st.error("Choose at least one file to upload.")
+            return
+        record.setdefault("attachments", []).extend(_files_from_upload(uploads))
+        open_forms.pop(pid, None)
         _reset_form(form)
         _notify(f"{project['project']} · BOQ files uploaded ({len(uploads)})")
 
