@@ -476,56 +476,6 @@ def _project_status_table() -> None:
     st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
 
 
-def _delete_purchase(purchase_id: str) -> None:
-    rows = _data()["procurement"]
-    row = next((r for r in rows if str(r.get("id")) == purchase_id), None)
-    if row is None:
-        return
-    rows.remove(row)
-    for file in row.get("attachments", []):
-        if file.get("id"):
-            db.delete_attachment(file["id"])
-    st.session_state.projectflow_notice = f"Purchase request deleted · {row['item']}"
-    _log(f"Purchase request deleted · {row['item']}")
-    _save_changes()
-
-
-def _procurement_table() -> None:
-    rows = _data()["procurement"]
-    if not rows:
-        st.info("No purchase orders or requests yet. Add one below.")
-        return
-    _entry_rows(
-        rows,
-        [
-            ("Project", lambda r: r.get("project")),
-            ("Item", lambda r: r["item"]),
-            ("Supplier", lambda r: r["supplier"]),
-            ("PO / request no.", lambda r: r["po"]),
-            ("Expected", lambda r: r["due"]),
-            ("Value", lambda r: _money(r["value"])),
-            ("Approved by", lambda r: (r.get("approved_by") or "") + (f"  \n:gray[{_date_text(r['approved_on'])}]"
-                                                                       if r.get("approved_by") and r.get("approved_on") else "")),
-            ("Received by", lambda r: r.get("receiver")),
-            ("Status", lambda r: r["status"]),
-            ("Files", lambda r: str(len(r["attachments"])) if r.get("attachments") else None),
-        ],
-        [1.5, 1.9, 1.5, 1.2, 1.1, 1.1, 1.3, 1.1, 1.5, 0.5],
-        _edit_purchase,
-        "purchase",
-        on_delete=_delete_purchase,
-        describe=lambda r: r["item"] + (f" ({r['po']})" if r.get("po") else ""),
-    )
-    with_files = [row for row in rows if row.get("attachments")]
-    if with_files:
-        with st.expander(f"Purchase documents ({sum(len(r['attachments']) for r in with_files)})",
-                         icon=":material/description:"):
-            for index, row in enumerate(rows):
-                if row.get("attachments"):
-                    st.markdown(f"**{row['item']}**" + (f" · {row['po']}" if row.get("po") else ""))
-                    _attachment_list(row["attachments"], f"purchase_files_{row.get('id', index)}")
-
-
 def _finance_table() -> None:
     rows = _data()["transactions"]
     if not rows:
@@ -549,13 +499,8 @@ def _finance_table() -> None:
 
 
 def _pending_approvals() -> list[dict]:
-    pending = [
-        {"Item": f"Purchase request · {row['item']}", "Project": row.get("project") or "—", "Status": row["status"]}
-        for row in _data()["procurement"]
-        if row["status"] == "Request pending approval"
-    ]
     names = {row["id"]: row["project"] for row in _data()["projects"]}
-    pending += [
+    pending = [
         {"Item": f"Design · {row['name']}", "Project": names.get(row["project_id"], "—"), "Status": row["status"]}
         for row in _data()["design_items"]
         if row["status"] == "Under review"
@@ -569,10 +514,10 @@ def _dashboard() -> None:
     st.write("Management overview of engineering work, procurement, delivery, and cash flow.")
 
     projects = _saved_projects()
-    procurement = _data()["procurement"]
     transactions = _data()["transactions"]
     on_track = sum(row["health"] == "On track" for row in projects)
-    watch_items = sum(row["status"] in {"Overdue", "In transit", "Awaiting delivery"} for row in procurement)
+    project_ids = {row["id"] for row in projects}
+    total_spent = sum(float(row.get("amount") or 0) for row in _data()["expenses"] if row.get("project_id") in project_ids)
     pending = _pending_approvals()
     outstanding = sum(
         row["amount"]
@@ -583,7 +528,7 @@ def _dashboard() -> None:
     metrics = st.columns(4)
     metrics[0].metric("Active projects", str(len(projects)), f"{on_track} on track" if projects else None)
     metrics[1].metric("Open approvals", str(len(pending)))
-    metrics[2].metric("Procurement watch", str(watch_items))
+    metrics[2].metric("Spent on projects", _money(total_spent))
     metrics[3].metric("Customer invoices outstanding", _money(outstanding))
 
     st.subheader("Project portfolio")
@@ -600,7 +545,11 @@ def _dashboard() -> None:
             for row in projects
             if row["health"] != "On track"
         ]
-        alerts += [f"{row['item']} from {row['supplier']} is **overdue**." for row in procurement if row["status"] == "Overdue"]
+        for row in projects:
+            quoted, spent = _quoted_cost(row["id"]), _actual_cost(row["id"])
+            if quoted and spent > quoted:
+                alerts.append(f"{row['project']} has spent **{_money(spent)}**, more than its quoted price "
+                              f"**{_money(quoted)}** (without GST).")
         for message in alerts:
             st.warning(message)
         if not alerts:
@@ -610,9 +559,9 @@ def _dashboard() -> None:
         customer_receipts = sum(
             row["amount"] for row in transactions if row["type"] == "Customer receipt" and row["status"] == "Received"
         )
-        supplier_commitments = sum(row["value"] for row in procurement)
+        quoted_total = sum(_quoted_cost(row["id"]) for row in projects)
         st.metric("Customer receipts", _money(customer_receipts))
-        st.metric("Supplier commitments", _money(supplier_commitments))
+        st.metric("Quoted value of projects (without GST)", _money(quoted_total))
         if projects:
             average = sum(row["progress"] for row in projects) / len(projects)
             st.progress(average / 100, text=f"Average project progress · {average:.0f}%")
@@ -1067,9 +1016,9 @@ def _edit_expense(expense_id: str) -> None:
 
 
 def _costs() -> None:
-    st.title("Project costs")
-    st.write("Three separate heads for each project: the **BOQ cost**, the **quoted cost** (with profit) "
-             "and the **actual cost spent** on the project.")
+    st.title("Procurement")
+    st.write("Project costs: the **BOQ cost**, the **quoted price** (without GST) "
+             "and the **actual cost spent** on the project, with every expense and its receipts.")
     project = _select_project("costs_project")
     if project is None:
         return
@@ -1206,9 +1155,8 @@ def _stage_summary(project: dict, key: str) -> None:
         st.caption("Enter the price without GST (our price). If you only enter the price with GST, "
                    f"the price without GST is worked out at {_GST_RATE:g}%.")
     elif key == "procurement":
-        rows = [row for row in _data()["procurement"] if row.get("project") == project["project"]]
-        st.caption(f"Purchase requests / orders for this project: **{len(rows)}** · value "
-                   f"**{_money(sum(row['value'] for row in rows))}** · manage them on **Procurement**.")
+        st.caption(f"Cost entries for this project: **{len(_expenses(pid))}** · spent "
+                   f"**{_money(_actual_cost(pid))}** · manage them on **Procurement**.")
 
 
 def _field_widget(spec: tuple, current, key: str, project_id: int):
@@ -1473,7 +1421,7 @@ def _tracker() -> None:
     metrics[1].metric("PO", po.get("po_status", "Awaiting"),
                       _money(po["po_value"]) if po.get("po_value") else None, delta_color="off")
     _cost_heads(pid)
-    st.caption("Add what is spent on the **Project costs** page.")
+    st.caption("Add what is spent on the **Procurement** page.")
     st.progress(closed / len(_LIFECYCLE), text=f"{closed} of {len(_LIFECYCLE)} stages closed")
 
     with st.expander("Summary", icon=":material/table_chart:"):
@@ -1725,81 +1673,6 @@ def _boq() -> None:
         _notify(f"{project['project']} · BOQ files uploaded ({len(uploads)})")
 
 
-def _procurement() -> None:
-    st.title("Procurement")
-    st.write("Purchase requests, supplier orders, receipt checks, and invoice matching.")
-    _procurement_table()
-
-    options = _data()["procurement"]
-    if options:
-        labels = [f"{row['po'] or 'No PO'} · {row['item']}" for row in options]
-        with st.form("receipt_check_form"):
-            st.subheader("Update purchase / receipt status")
-            selected = st.selectbox("Purchase order", range(len(labels)), format_func=lambda i: labels[i])
-            receipt_status = st.selectbox(
-                "Status",
-                [
-                    "Request pending approval", "PO approved", "In transit", "Awaiting delivery",
-                    "Received — inspection pending", "Received and inspected", "Overdue",
-                ],
-            )
-            cols = st.columns(3)
-            approved_by = cols[0].text_input("Approved by (budget approval)", placeholder="e.g. CEO name").strip()
-            approved_on = cols[1].date_input("Approval date", value=None, format="DD/MM/YYYY")
-            receiver = cols[2].text_input("Received / updated by")
-            submitted = st.form_submit_button("Save status", type="primary", icon=":material/save:")
-        if submitted:
-            row = options[selected]
-            approver = approved_by or row.get("approved_by", "")
-            if receipt_status.startswith("Received") and not receiver.strip():
-                st.error("Enter who received the goods. The receipt is marked incomplete until a receiver is recorded.")
-            elif _approval_missing(receipt_status, approver):
-                st.error(_APPROVAL_ERROR)
-            else:
-                row["status"] = receipt_status
-                if approved_by:
-                    row["approved_by"] = approved_by
-                    row["approved_on"] = approved_on or row.get("approved_on") or date.today()
-                if receiver.strip():
-                    row["receiver"] = receiver.strip()
-                _notify(f"Purchase status updated · {row['item']} · {receipt_status}")
-
-    st.info("Before payment: verify the approved PO, received quantity and condition, and matching supplier invoice.")
-
-    with st.form("purchase_request_form", clear_on_submit=True):
-        st.subheader("Add a purchase request / order")
-        project = _project_picker("Project", "purchase_project")
-        item = st.text_input("Item / service")
-        supplier = st.text_input("Supplier (if known)")
-        po = st.text_input("PO / request number (if any)")
-        due = st.date_input("Expected delivery", value=None, format="DD/MM/YYYY")
-        value = st.number_input("Estimated value (PKR)", min_value=0.0, step=1000.0, format="%.0f")
-        cols = st.columns(2)
-        approved_by = cols[0].text_input("Approved by (budget approval)", placeholder="Leave empty if not approved yet")
-        approved_on = cols[1].date_input("Approval date", value=None, format="DD/MM/YYYY")
-        uploads = st.file_uploader("Attach files from PC (quotation, PO, invoice…)", accept_multiple_files=True)
-        submitted = st.form_submit_button("Save request", type="primary", icon=":material/save:")
-    if submitted:
-        if not item.strip():
-            st.error("Enter an item or service for the request.")
-        else:
-            options.append(
-                {
-                    "project": project,
-                    "item": item.strip(),
-                    "supplier": supplier.strip() or "Supplier to be confirmed",
-                    "po": po.strip(),
-                    "due": due.strftime("%d %b %Y") if due else "To be confirmed",
-                    "value": value,
-                    "status": "PO approved" if approved_by.strip() else "Request pending approval",
-                    "approved_by": approved_by.strip(),
-                    "approved_on": (approved_on or date.today()) if approved_by.strip() else None,
-                    "attachments": _files_from_upload(uploads),
-                }
-            )
-            _notify(f"Purchase request added · {item.strip()}")
-
-
 def _inspection() -> None:
     st.title("Inspection & delivery")
     st.write("Record site readiness, inspection locations, evidence, and results.")
@@ -1940,17 +1813,7 @@ def _finance() -> None:
 # Entry lists with an Edit button on each row
 # ---------------------------------------------------------------------------
 
-def _approval_missing(status: str, approved_by: str) -> bool:
-    """Every purchase past "Request pending approval" needs the budget approver (the CEO) recorded."""
-    return status != "Request pending approval" and not approved_by.strip()
 
-
-_APPROVAL_ERROR = "Enter who approved this purchase (budget approval from the CEO) before moving it past pending approval."
-
-_PURCHASE_STATUS = [
-    "Request pending approval", "PO approved", "In transit", "Awaiting delivery",
-    "Received — inspection pending", "Received and inspected", "Overdue",
-]
 _TRANSACTION_TYPES = ["Customer receipt", "Customer invoice", "Supplier invoice", "Supplier payment"]
 _TRANSACTION_STATUS = ["Pending", "Submitted", "Received", "Approved", "Paid", "Awaiting goods receipt"]
 _INSPECTION_RESULTS = ["Pass", "Finding requires review", "Not accessible"]
@@ -1995,41 +1858,6 @@ def _entry_rows(records: list, columns: list, widths: list, on_edit, key: str, o
                 st.write(f"Delete **{describe(record) if describe else 'this entry'}**? This can't be undone.")
                 st.button("Yes, delete", type="primary", icon=":material/delete:", key=f"{key}_confirm_{rid}",
                           on_click=on_delete, args=(rid,))
-
-
-@st.dialog("Edit purchase request / order", width="large")
-def _edit_purchase(index: int) -> None:
-    row = _data()["procurement"][index]
-    with st.form("edit_purchase"):
-        project = _project_picker("Project", "edit_purchase_project", row.get("project", ""))
-        cols = st.columns(2)
-        item = cols[0].text_input("Item / service", value=row["item"])
-        supplier = cols[1].text_input("Supplier", value=row["supplier"])
-        cols = st.columns(3)
-        po = cols[0].text_input("PO / request number", value=row["po"])
-        due = cols[1].date_input("Expected delivery", value=_parse_date(row["due"]), format="DD/MM/YYYY")
-        value = cols[2].number_input("Estimated value (PKR)", min_value=0.0, step=1000.0, value=float(row["value"]))
-        cols = st.columns(3)
-        status = cols[0].selectbox("Status", _PURCHASE_STATUS, index=_index_of(_PURCHASE_STATUS, row["status"]))
-        approved_by = cols[1].text_input("Approved by (budget approval)", value=row.get("approved_by", ""))
-        approved_on = cols[2].date_input("Approval date", value=row.get("approved_on"), format="DD/MM/YYYY")
-        receiver = st.text_input("Received / updated by", value=row.get("receiver", ""))
-        saved = st.form_submit_button("Save changes", type="primary", icon=":material/save:")
-    st.markdown("**Purchase documents**")
-    _files_panel(row.setdefault("attachments", []), f"purchase_dialog_{row.get('id', index)}")
-    if saved:
-        if not item.strip():
-            st.error("Enter an item or service.")
-        elif status.startswith("Received") and not receiver.strip():
-            st.error("Enter who received the goods.")
-        elif _approval_missing(status, approved_by):
-            st.error(_APPROVAL_ERROR)
-        else:
-            row.update(project=project, item=item.strip(), supplier=supplier.strip() or "Supplier to be confirmed",
-                       po=po.strip(), due=_date_text(due), value=value, status=status, receiver=receiver.strip(),
-                       approved_by=approved_by.strip(),
-                       approved_on=(approved_on or date.today()) if approved_by.strip() else None)
-            _notify(f"Purchase updated · {row['item']}")
 
 
 @st.dialog("Edit transaction", width="large")
@@ -2135,7 +1963,6 @@ def _edit_boq_line(line_id: int) -> None:
             line.update(design_item_id=design_id, category=(category or "Other").strip(),
                         description=description.strip(), make=make.strip(), qty=qty, unit=unit or "Nos", rate=rate)
             _notify(f"BOQ line updated · {line['description']}")
-
 
 
 # ---------------------------------------------------------------------------
@@ -2250,11 +2077,9 @@ def render(view: str) -> None:
         _boq()
     elif view == "Design & reviews":
         _design()
-    elif view == "Procurement":
-        _procurement()
+    elif view in ("Procurement", "Project costs"):
+        _costs()
     elif view == "Inspection & delivery":
         _inspection()
     elif view == "Finance":
         _finance()
-    elif view == "Project costs":
-        _costs()
