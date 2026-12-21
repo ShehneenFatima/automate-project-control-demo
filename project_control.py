@@ -588,9 +588,12 @@ def _portfolio_frame(projects: list[dict]) -> pd.DataFrame:
 
 def _dashboard_filters(frame: pd.DataFrame) -> pd.DataFrame:
     with st.container(horizontal=True, vertical_alignment="bottom", gap="medium"):
-        customers = st.multiselect("Customer", sorted(frame["Customer"].unique()), placeholder="All customers",
+        # The same lists as the Projects page: every known client / nature, plus any typed in by users.
+        customer_options = _merged_options(sorted(_PAKISTAN_CLIENTS), set(frame["Customer"]))
+        nature_options = _merged_options(_INQUIRY_NATURE, set(frame["Nature"]) - {"—"})
+        customers = st.multiselect("Customer", customer_options, placeholder="All customers",
                                    key="dash_customer", width=320)
-        natures = st.multiselect("Nature of inquiry", sorted(frame["Nature"].unique()), placeholder="All types",
+        natures = st.multiselect("Nature of inquiry", nature_options, placeholder="All types",
                                  key="dash_nature", width=320)
         health = st.pills("Health", _HEALTH_OPTIONS, selection_mode="multi", key="dash_health",
                           format_func=lambda h: _HEALTH_LABEL.get(h, h))
