@@ -492,11 +492,20 @@ def _procurement_table() -> None:
             ("Value", lambda r: _money(r["value"])),
             ("Received by", lambda r: r.get("receiver")),
             ("Status", lambda r: r["status"]),
+            ("Files", lambda r: str(len(r["attachments"])) if r.get("attachments") else None),
         ],
-        [1.6, 2, 1.6, 1.3, 1.2, 1.1, 1.2, 1.6],
+        [1.6, 2, 1.6, 1.3, 1.2, 1.1, 1.2, 1.6, 0.6],
         _edit_purchase,
         "purchase",
     )
+    with_files = [row for row in rows if row.get("attachments")]
+    if with_files:
+        with st.expander(f"Purchase documents ({sum(len(r['attachments']) for r in with_files)})",
+                         icon=":material/description:"):
+            for index, row in enumerate(rows):
+                if row.get("attachments"):
+                    st.markdown(f"**{row['item']}**" + (f" · {row['po']}" if row.get("po") else ""))
+                    _attachment_list(row["attachments"], f"purchase_files_{row.get('id', index)}")
 
 
 def _finance_table() -> None:
@@ -1654,8 +1663,9 @@ def _procurement() -> None:
         supplier = st.text_input("Supplier (if known)")
         po = st.text_input("PO / request number (if any)")
         due = st.date_input("Expected delivery", value=None, format="DD/MM/YYYY")
-        value = st.number_input("Estimated value (PKR)", min_value=0.0, step=1000.0)
-        submitted = st.form_submit_button("Add request")
+        value = st.number_input("Estimated value (PKR)", min_value=0.0, step=1000.0, format="%.0f")
+        uploads = st.file_uploader("Attach files from PC (quotation, PO, invoice…)", accept_multiple_files=True)
+        submitted = st.form_submit_button("Save request", type="primary", icon=":material/save:")
     if submitted:
         if not item.strip():
             st.error("Enter an item or service for the request.")
@@ -1669,6 +1679,7 @@ def _procurement() -> None:
                     "due": due.strftime("%d %b %Y") if due else "To be confirmed",
                     "value": value,
                     "status": "Request pending approval",
+                    "attachments": _files_from_upload(uploads),
                 }
             )
             _notify(f"Purchase request added · {item.strip()}")
@@ -1869,7 +1880,9 @@ def _edit_purchase(index: int) -> None:
         cols = st.columns(2)
         status = cols[0].selectbox("Status", _PURCHASE_STATUS, index=_index_of(_PURCHASE_STATUS, row["status"]))
         receiver = cols[1].text_input("Received / updated by", value=row.get("receiver", ""))
-        saved = st.form_submit_button("Save changes", type="primary")
+        saved = st.form_submit_button("Save changes", type="primary", icon=":material/save:")
+    st.markdown("**Purchase documents**")
+    _files_panel(row.setdefault("attachments", []), f"purchase_dialog_{row.get('id', index)}")
     if saved:
         if not item.strip():
             st.error("Enter an item or service.")
