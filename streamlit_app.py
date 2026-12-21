@@ -217,6 +217,7 @@ with st.sidebar:
             "BOQ",
             "Procurement",
             "Inspection & delivery",
+            "Project costs",
             "Finance",
             "Store Assistant",
         ],

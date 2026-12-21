@@ -23,6 +23,7 @@ _INITIAL_DATA = {
     "findings": [],
     "design_items": [],
     "boq": [],
+    "expenses": [],
     "lifecycle": {},
     "activity": [],
 }
@@ -107,7 +108,7 @@ def _notify(message: str) -> None:
 # Database sync: every entry is one row; only changed entries are written
 # ---------------------------------------------------------------------------
 
-_LIST_COLLECTIONS = ["projects", "procurement", "transactions", "findings", "design_items", "boq", "activity"]
+_LIST_COLLECTIONS = ["projects", "procurement", "transactions", "findings", "design_items", "boq", "expenses", "activity"]
 
 
 def _iter_attachments(value):
@@ -314,6 +315,7 @@ def _delete_project(project_id: int) -> None:
     data["lifecycle"].pop(project_id, None)
     data["design_items"] = [i for i in data["design_items"] if i["project_id"] != project_id]
     data["boq"] = [l for l in data["boq"] if l["project_id"] != project_id]
+    data["expenses"] = [e for e in data["expenses"] if e.get("project_id") != project_id]
     _editing().discard(project_id)
     st.session_state.projectflow_notice = f"{row['project'] or 'Blank project row'} deleted."
     if row.get("saved"):
@@ -918,24 +920,164 @@ def _signed(amount: float) -> str:
     return ("+" if amount >= 0 else "-") + _money(amount)
 
 
-def _value_comparison(project_id: int) -> None:
-    """BOQ total, cost and quoted value side by side, with the differences."""
-    boq = _boq_total(project_id)
-    cost = float(_stage(project_id, "cost_sheet").get("total_cost") or 0)
-    cost_gst = float(_stage(project_id, "cost_sheet").get("total_cost_gst") or 0)
-    quoted = float(_stage(project_id, "submission").get("quoted_value") or 0)
+def _expenses(project_id: int) -> list[dict]:
+    return [row for row in _data()["expenses"] if row.get("project_id") == project_id]
+
+
+def _actual_cost(project_id: int) -> float:
+    return sum(float(row.get("amount") or 0) for row in _expenses(project_id))
+
+
+def _quoted_cost(project_id: int) -> float:
+    return float(_stage(project_id, "submission").get("quoted_value") or 0)
+
+
+def _cost_heads(project_id: int) -> None:
+    """Three separate heads: BOQ cost, quoted cost (with profit) and the actual cost spent."""
+    boq, quoted, actual = _boq_total(project_id), _quoted_cost(project_id), _actual_cost(project_id)
     cols = st.columns(4, border=True)
-    cols[0].metric("BOQ total", _money(boq))
-    cols[1].metric("Total cost (without GST)", _money(cost),
-                   f"{_signed(cost - boq)} vs BOQ" if cost and boq else None, delta_color="off")
-    cols[2].metric("Total cost (with GST)", _money(cost_gst) if cost_gst else "—")
-    profit = f"{_signed(quoted - cost)} profit"
-    if cost:
-        profit += f" · {(quoted - cost) / cost * 100:.1f}% on cost"
-    cols[3].metric("Quoted value", _money(quoted), profit if quoted and cost else None)
-    if quoted and boq:
-        st.caption(f"Quoted value vs BOQ total: **{_signed(quoted - boq)}**"
-                   f" ({(quoted - boq) / boq * 100:+.1f}%)")
+    cols[0].metric("BOQ cost", _money(boq),
+                   f"{_signed(actual - boq)} spent vs BOQ" if actual and boq else None,
+                   delta_color="inverse" if actual and boq else "off")
+    cols[1].metric("Quoted cost (with profit)", _money(quoted),
+                   f"{_signed(quoted - boq)} vs BOQ" if quoted and boq else None, delta_color="off")
+    cols[2].metric("Actual cost spent", _money(actual), f"{len(_expenses(project_id))} expense entries",
+                   delta_color="off", delta_arrow="off")
+    profit = quoted - actual
+    cols[3].metric("Profit (quoted − spent)", (_signed(profit) if quoted else "—"),
+                   f"{profit / actual * 100:.1f}% on cost spent" if quoted and actual else None,
+                   delta_color="normal" if profit >= 0 else "inverse")
+
+
+_EXPENSE_CATEGORIES = ["Material / equipment", "Labour", "Subcontractor", "Transport / freight", "Travel & site expenses",
+                       "Tools & consumables", "Testing & calibration", "Duties & taxes", "Other"]
+
+
+def _delete_expense(expense_id: str) -> None:
+    rows = _data()["expenses"]
+    row = next((r for r in rows if r["id"] == expense_id), None)
+    if row is None:
+        return
+    rows.remove(row)
+    for file in row.get("attachments", []):
+        if file.get("id"):
+            db.delete_attachment(file["id"])
+    st.session_state.projectflow_notice = f"Expense deleted · {row['description']} · {_money(row['amount'])}"
+
+
+@st.dialog("Edit expense", width="large")
+def _edit_expense(expense_id: str) -> None:
+    row = next(r for r in _data()["expenses"] if r["id"] == expense_id)
+    categories = _with_current(_merged_options(_EXPENSE_CATEGORIES, {r["category"] for r in _data()["expenses"]}),
+                               row["category"])
+    with st.form("edit_expense"):
+        cols = st.columns(3)
+        when = cols[0].date_input("Date", value=row.get("date"), format="DD/MM/YYYY")
+        category = cols[1].selectbox("Head / category", categories, index=_index_of(categories, row["category"]),
+                                     accept_new_options=True)
+        amount = cols[2].number_input("Amount spent (PKR)", min_value=0.0, step=1000.0, value=float(row["amount"]),
+                                      format="%.0f")
+        cols = st.columns(2)
+        description = cols[0].text_input("Description", value=row["description"])
+        paid_to = cols[1].text_input("Paid to (supplier / person)", value=row.get("paid_to", ""))
+        notes = st.text_area("Notes", value=row.get("notes", ""), height=80)
+        uploads = st.file_uploader("Attach more receipts / bills from PC", accept_multiple_files=True)
+        saved = st.form_submit_button("Save changes", type="primary", icon=":material/save:")
+    if saved:
+        if not description.strip() or amount <= 0:
+            st.error("Enter a description and an amount above zero.")
+        else:
+            row.update(date=when, category=(category or "Other").strip(), amount=amount,
+                       description=description.strip(), paid_to=paid_to.strip(), notes=notes.strip())
+            row.setdefault("attachments", []).extend(_files_from_upload(uploads))
+            _notify(f"Expense updated · {row['description']}")
+
+
+def _costs() -> None:
+    st.title("Project costs")
+    st.write("Three separate heads for each project: the **BOQ cost**, the **quoted cost** (with profit) "
+             "and the **actual cost spent** on the project.")
+    project = _select_project("costs_project")
+    if project is None:
+        return
+    pid = project["id"]
+    _cost_heads(pid)
+    margin = float(_stage(pid, "margin").get("margin_pct") or 0)
+    budget = float(_stage(pid, "budget").get("budget_amount") or 0)
+    notes = ["BOQ cost comes from the **BOQ** stage (or the BOQ lines)",
+             "quoted cost from **Proposal submission → Quoted value**"]
+    if margin:
+        notes.append(f"profit margin set at **{margin:g}%**")
+    if budget:
+        notes.append(f"approved budget **{_money(budget)}** · spent so far **{_actual_cost(pid) / budget * 100:.0f}%**")
+    st.caption(" · ".join(notes) + ".")
+
+    st.subheader("Actual cost spent")
+    rows = _expenses(pid)
+    if not rows:
+        st.info("No expenses recorded for this project yet. Add what is spent below.")
+    else:
+        widths = [1.1, 1.6, 2.6, 1.8, 1.4, 0.7, 0.5, 0.5]
+        header = st.columns(widths, vertical_alignment="bottom")
+        for col, label in zip(header, ["Date", "Head", "Description", "Paid to", "Amount", "Files"]):
+            col.markdown(f"**{label}**")
+        for row in rows:
+            cols = st.columns(widths, vertical_alignment="center")
+            cols[0].write(row["date"].strftime("%d %b %Y") if row.get("date") else "—")
+            cols[1].write(row["category"])
+            cols[2].write(row["description"] + (f"  \n:gray[{row['notes']}]" if row.get("notes") else ""))
+            cols[3].write(row.get("paid_to") or "—")
+            cols[4].write(f"**{_money(row['amount'])}**")
+            cols[5].write(str(len(row.get("attachments", []))) if row.get("attachments") else "—")
+            if cols[6].button("", icon=":material/edit:", help="Edit this expense", type="tertiary",
+                              key=f"expense_edit_{row['id']}"):
+                _edit_expense(row["id"])
+            with cols[7].popover("", icon=":material/delete:", help="Delete this expense", type="tertiary",
+                                 key=f"expense_delete_{row['id']}"):
+                st.write(f"Delete **{row['description']}** ({_money(row['amount'])})?")
+                st.button("Yes, delete", type="primary", icon=":material/delete:", key=f"expense_confirm_{row['id']}",
+                          on_click=_delete_expense, args=(row["id"],))
+        by_head: dict[str, float] = {}
+        for row in rows:
+            by_head[row["category"]] = by_head.get(row["category"], 0) + float(row["amount"])
+        st.caption("By head: " + " · ".join(f"{head} **{_money(total)}**" for head, total in
+                                            sorted(by_head.items(), key=lambda item: -item[1])))
+        with_files = [row for row in rows if row.get("attachments")]
+        if with_files:
+            with st.expander(f"Receipts & bills ({sum(len(r['attachments']) for r in with_files)})",
+                             icon=":material/receipt_long:"):
+                for row in with_files:
+                    st.markdown(f"**{row['description']}** · {_money(row['amount'])}")
+                    _attachment_list(row["attachments"], f"expense_{row['id']}")
+
+    form = f"expense_{pid}"
+    version = _form_version(form)
+    k = lambda name: f"{form}_{name}_{version}"
+    with st.form(f"{form}_form_{version}"):
+        st.markdown("**Add an expense**")
+        cols = st.columns(3)
+        when = cols[0].date_input("Date", value=date.today(), format="DD/MM/YYYY", key=k("date"))
+        category = cols[1].selectbox(
+            "Head / category", _merged_options(_EXPENSE_CATEGORIES, {r["category"] for r in _data()["expenses"]}),
+            index=None, placeholder="Select or type a head", accept_new_options=True, key=k("category"))
+        amount = cols[2].number_input("Amount spent (PKR)", min_value=0.0, step=1000.0, format="%.0f", key=k("amount"))
+        cols = st.columns(2)
+        description = cols[0].text_input("Description", key=k("description")).strip()
+        paid_to = cols[1].text_input("Paid to (supplier / person)", key=k("paid_to")).strip()
+        notes = st.text_area("Notes", height=80, key=k("notes")).strip()
+        uploads = st.file_uploader("Attach receipts / bills from PC", accept_multiple_files=True, key=k("files"))
+        submitted = st.form_submit_button("Add expense", type="primary", icon=":material/add:")
+    if submitted:
+        if not description or amount <= 0:
+            st.error("Enter a description and an amount above zero.")
+            return
+        _data()["expenses"].append({
+            "id": uuid.uuid4().hex, "project_id": pid, "date": when, "category": (category or "Other").strip(),
+            "description": description, "paid_to": paid_to, "amount": amount, "notes": notes,
+            "attachments": _files_from_upload(uploads),
+        })
+        _reset_form(form)
+        _notify(f"{project['project']} · expense added · {description} · {_money(amount)}")
 
 
 def _design_items(project_id: int) -> list[dict]:
@@ -1176,7 +1318,8 @@ def _tracker() -> None:
     metrics[0].metric("Current stage", current)
     metrics[1].metric("PO", po.get("po_status", "Awaiting"),
                       _money(po["po_value"]) if po.get("po_value") else None, delta_color="off")
-    _value_comparison(pid)
+    _cost_heads(pid)
+    st.caption("Add what is spent on the **Project costs** page.")
     st.progress(closed / len(_LIFECYCLE), text=f"{closed} of {len(_LIFECYCLE)} stages closed")
 
     with st.expander("Summary", icon=":material/table_chart:"):
@@ -1914,3 +2057,5 @@ def render(view: str) -> None:
         _inspection()
     elif view == "Finance":
         _finance()
+    elif view == "Project costs":
+        _costs()
