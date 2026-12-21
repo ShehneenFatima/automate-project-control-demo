@@ -170,14 +170,32 @@ def _load() -> None:
     st.session_state.projectflow_demo_data = data
     st.session_state.projectflow_snapshot = _record_rows(data)
     _merge_old_boq_approval(data)  # saved on the next sync
-    _release_site_visit_stage(data)
+    _two_phase_layout(data)
 
 
-def _release_site_visit_stage(data: dict) -> None:
-    """Projects left at "Site visits" while visits are going on move on to their real current stage."""
+def _two_phase_layout(data: dict) -> None:
+    """Once per project: fit stages saved before the tracker was split at the PO into the new layout."""
     for row in data["projects"]:
-        if row.get("stage") == "Site visits" and data["lifecycle"].get(row["id"], {}).get("site_visits", {}).get("visits"):
-            _sync_project_progress(row["id"])
+        stages = data["lifecycle"].setdefault(row["id"], {})
+        if stages.get("_layout") == 2:
+            continue
+        execution_started = any(stages.get(k, {}).get("status", "Not started") != "Not started"
+                                for k in ("budget", "procurement", "site_visits", "delivery"))
+        if execution_started and "detailed_design" not in stages:
+            stages["detailed_design"] = {"status": "Not applicable",
+                                         "notes": "Design was completed before the PO (set automatically)."}
+        quote_started = any(stages.get(k, {}).get("status", "Not started") != "Not started"
+                            for k in ("boq", "drawings", "cost_sheet", "margin", "submission", "po"))
+        has_survey = any(_visit_phase(row["id"], v) == "Before PO" for v in stages.get("site_visits", {}).get("visits", []))
+        if quote_started and not has_survey and "site_survey" not in stages:
+            stages["site_survey"] = {"status": "Not applicable",
+                                     "notes": "No survey visit recorded before the PO (set automatically)."}
+        old_delivery = stages.get("delivery", {}).get("status", "Not started")
+        if "delivery_testing" not in stages and old_delivery != "Not started":
+            stages["delivery_testing"] = {"status": old_delivery}
+        stages["_layout"] = 2
+        _visits_started(row["id"])
+        _sync_project_progress(row["id"])
 
 
 def _merge_old_boq_approval(data: dict) -> None:
@@ -511,9 +529,13 @@ def _portfolio_frame(projects: list[dict]) -> pd.DataFrame:
         pid = p["id"]
         boq, quoted, spent = _boq_total(pid), _quoted_cost(pid), _actual_cost(pid)
         target = _delivery_date(p["target_delivery"])
+        po = _po_status(pid)
+        phase = ("PO lost" if po == "Lost" else "Completed" if p["stage"] == "Completed"
+                 else "Execution" if po == "Received" else "Inquiry / quotation")
         rows.append({
             "id": pid, "Project": p["project"], "Customer": p["customer"], "Nature": p.get("nature") or "—",
-            "Stage": p["stage"], "Progress": p["progress"], "Health": p["health"],
+            "Phase": phase, "Stage": p["stage"], "Progress": p["progress"], "Health": p["health"],
+            "Submitted": _stage_status(pid, "submission") in _CLOSED or bool(_quoted_cost(pid)),
             "Target delivery": target, "Days left": (target - date.today()).days,
             "BOQ cost": boq, "Quoted (without GST)": quoted, "Spent": spent,
             "Profit": quoted - spent if quoted else None,
@@ -542,8 +564,16 @@ def _kpi_tiles(frame: pd.DataFrame) -> None:
     quoted, spent = frame["Quoted (without GST)"].sum(), frame["Spent"].sum()
     profit = frame["Profit"].dropna().sum()
     on_track = int((frame["Health"] == "On track").sum())
-    cols = st.columns(4, border=True)
-    cols[0].metric("Active projects", str(len(frame)), f"{on_track} on track", delta_color="off", delta_arrow="off")
+    running = int((frame["Phase"] == "Execution").sum())
+    inquiries = int((frame["Phase"] == "Inquiry / quotation").sum())
+    submitted = frame[frame["Submitted"]]
+    won = int(submitted["Phase"].isin(["Execution", "Completed"]).sum())
+    cols = st.columns(5, border=True)
+    cols[4].metric("Win rate (PO ÷ proposals)", f"{won / len(submitted) * 100:.0f}%" if len(submitted) else "—",
+                   f"{won} of {len(submitted)} proposals won" if len(submitted) else None,
+                   delta_color="off", delta_arrow="off")
+    cols[0].metric("Running projects (after PO)", str(running), f"{inquiries} open inquiries · {on_track} on track",
+                   delta_color="off", delta_arrow="off")
     cols[1].metric("Quoted value (without GST)", _money(quoted),
                    f"BOQ cost {_money(frame['BOQ cost'].sum())}", delta_color="off", delta_arrow="off")
     cols[2].metric("Spent so far", _money(spent),
@@ -557,14 +587,20 @@ def _kpi_tiles(frame: pd.DataFrame) -> None:
 def _pipeline_chart(frame: pd.DataFrame):
     counts = frame["Stage"].value_counts()
     stages = _PROJECT_STAGES + [s for s in counts.index if s not in _PROJECT_STAGES]
-    data = pd.DataFrame({"Stage": stages, "Projects": [int(counts.get(s, 0)) for s in stages]})
+    phase_one = {_STAGE_TITLES[k] for k in _PHASE_1}
+    phase_of = lambda s: ("Phase 1 · to PO" if s in phase_one else
+                          "Phase 2 · execution" if s in {_STAGE_TITLES[k] for k in _PHASE_2} or s == "Completed"
+                          else "Other")
+    data = pd.DataFrame({"Stage": stages, "Projects": [int(counts.get(s, 0)) for s in stages],
+                         "Phase": [phase_of(s) for s in stages]})
+    phases = ["Phase 1 · to PO", "Phase 2 · execution", "Other"]
     pick = alt.selection_point(fields=["Stage"], name="stage")
     bars = alt.Chart(data).mark_bar(cornerRadiusEnd=4, height=14).encode(
         y=alt.Y("Stage:N", sort=stages, title=None, axis=alt.Axis(labelLimit=220)),
         x=alt.X("Projects:Q", title="Projects", axis=alt.Axis(tickMinStep=1, format="d")),
-        color=alt.value(_BAR),
+        color=alt.Color("Phase:N", scale=alt.Scale(domain=phases, range=["#257de0", "#f47230", "#999999"])),
         opacity=alt.condition(pick, alt.value(1), alt.value(0.35)),
-        tooltip=[alt.Tooltip("Stage:N"), alt.Tooltip("Projects:Q")],
+        tooltip=[alt.Tooltip("Stage:N"), alt.Tooltip("Phase:N"), alt.Tooltip("Projects:Q")],
     ).add_params(pick)
     labels = alt.Chart(data).transform_filter("datum.Projects > 0").mark_text(
         align="left", dx=6, color=_INK_2, fontSize=12).encode(
@@ -644,13 +680,17 @@ def _project_detail(row: pd.Series) -> None:
                       f"{days} days left" if days >= 0 else f"{-days} days late",
                       delta_color="normal" if days >= 0 else "inverse", delta_arrow="off", width="content")
         st.progress(int(row["Progress"]) / 100, text=f"{row['Progress']}% · current stage: **{row['Stage']}**")
-        badges = []
-        for number, (key, title, *_rest) in enumerate(_LIFECYCLE, start=1):
-            status = statuses[key]
-            color = "green" if status in _CLOSED else ("blue" if status == "In progress" else "gray")
-            mark = "✓" if status in _CLOSED else ("●" if status == "In progress" else "○")
-            badges.append(f":{color}-badge[{mark} {number}. {title}]")
-        st.markdown(" ".join(badges))
+        number = 0
+        for phase_title, keys in _PHASES:
+            badges = []
+            for key in keys:
+                number += 1
+                status = statuses[key]
+                settled = _stage_settled(pid, key, status)
+                color = "green" if settled else ("blue" if status == "In progress" else "gray")
+                mark = "✓" if settled else ("●" if status == "In progress" else "○")
+                badges.append(f":{color}-badge[{mark} {number}. {_STAGE_TITLES[key]}]")
+            st.markdown(f"**{phase_title}**  \n" + " ".join(badges))
         cols = st.columns(4)
         cols[0].metric("BOQ cost", _money(row["BOQ cost"]))
         cols[1].metric("Quoted (without GST)", _money(row["Quoted (without GST)"]))
@@ -709,7 +749,7 @@ def _dashboard() -> None:
     st.subheader("Projects" + (f" · {stage}" if stage else ""))
     shown = table.assign(Health=table["Health"].map(lambda h: _HEALTH_LABEL.get(h, h)))
     table_event = st.dataframe(
-        shown.drop(columns=["id", "Days left"]), hide_index=True, width="stretch", key="dash_table",
+        shown.drop(columns=["id", "Days left", "Submitted"]), hide_index=True, width="stretch", key="dash_table",
         on_select="rerun", selection_mode="single-row",
         column_config={
             "Progress": st.column_config.ProgressColumn("Progress", min_value=0, max_value=100, format="%d%%"),
@@ -980,6 +1020,7 @@ _LIFECYCLE = [
         ("channel", "Received via", "select", ["Email", "Phone", "Site visit", "Tender / portal", "Other"]),
         ("reference", "Inquiry reference", "text"),
     ]),
+    ("site_survey", "Site survey visits", "Date", "Responsible", []),
     ("architecture", "System architecture", "Date", "Prepared by", [
         ("summary", "Architecture summary", "textarea"),
     ]),
@@ -1003,12 +1044,15 @@ _LIFECYCLE = [
         ("po_number", "PO number", "text"),
         ("po_value", "PO value (PKR)", "money"),
     ]),
-    ("procurement", "Procurement", "Date", "Responsible", []),
+    # ---- Phase 2: project execution (after the PO) ----
     ("budget", "Budget approval", "Approval date", "Approved by", [
         ("budget_amount", "Approved budget (PKR)", "money"),
     ]),
+    ("detailed_design", "Detailed design", "Date", "Prepared by", []),
+    ("procurement", "Procurement", "Date", "Responsible", []),
     ("site_visits", "Site visits", "Date", "Responsible", []),
-    ("delivery", "Delivery", "Delivery date", "Delivered by", [
+    ("delivery_testing", "Delivery & testing", "Date", "Responsible", []),
+    ("delivery", "Handover & client acceptance", "Handover date", "Handed over by", [
         ("received_by", "Received by (customer)", "text"),
         ("acceptance", "Customer acceptance", "select", ["Pending", "Accepted", "Accepted with remarks", "Rejected"]),
     ]),
@@ -1021,7 +1065,14 @@ for _key, _title, _date_label, _person_label, _fields in _LIFECYCLE:
     if _approval_started and _person_label != "Approved by":
         _fields.insert(0, ("approved_by", "Approved by", "text"))
 
-_PROJECT_STAGES = [title for _, title, *_ in _LIFECYCLE] + ["Completed"]
+_PHASE_1 = ["inquiry", "site_survey", "architecture", "boq", "drawings", "cost_sheet", "margin", "submission", "po"]
+_PHASE_2 = ["budget", "detailed_design", "procurement", "site_visits", "delivery_testing", "delivery"]
+_PHASES = [("Phase 1 · Inquiry to PO", _PHASE_1), ("Phase 2 · Project execution (after PO)", _PHASE_2)]
+assert [key for key, *_ in _LIFECYCLE] == _PHASE_1 + _PHASE_2
+_STAGE_TITLES = {key: title for key, title, *_ in _LIFECYCLE}
+_VISIT_STAGES = {"site_survey": "Before PO", "site_visits": "After PO"}  # both read the one list of visits
+_PO_LOST = "PO lost"
+_PROJECT_STAGES = [title for _, title, *_ in _LIFECYCLE] + ["Completed", _PO_LOST]
 
 
 def _lifecycle(project_id: int) -> dict:
@@ -1036,16 +1087,48 @@ def _stage_status(project_id: int, key: str) -> str:
     return _lifecycle(project_id).get(key, {}).get("status", "Not started")
 
 
+def _po_status(project_id: int) -> str:
+    po = _lifecycle(project_id).get("po", {})
+    if po.get("po_status"):
+        return po["po_status"]
+    return "Received" if po.get("status") == "Done" else "Awaiting"
+
+
+def _po_received(project_id: int) -> bool:
+    return _po_status(project_id) == "Received"
+
+
+def _visit_phase(project_id: int, visit: dict) -> str:
+    """Before PO or After PO: as set on the visit, otherwise worked out from the PO date."""
+    if visit.get("phase") in ("Before PO", "After PO"):
+        return visit["phase"]
+    if not _po_received(project_id):
+        return "Before PO"
+    po_date = _lifecycle(project_id).get("po", {}).get("date")
+    if po_date and visit.get("date") and visit["date"] < po_date:
+        return "Before PO"
+    return "After PO"
+
+
+def _phase_visits(project_id: int, phase: str) -> list[dict]:
+    visits = _lifecycle(project_id).get("site_visits", {}).get("visits", [])
+    return [v for v in visits if _visit_phase(project_id, v) == phase]
+
+
 def _stage_settled(project_id: int, key: str, status: str) -> bool:
     """A stage no longer holding the project back. Site visits happen alongside the other work,
-    so once at least one visit is recorded they don't keep the project at that stage."""
+    so once a visit of that phase is recorded they don't keep the project at that stage."""
     if status in _CLOSED:
         return True
-    return key == "site_visits" and bool(_lifecycle(project_id).get("site_visits", {}).get("visits"))
+    return key in _VISIT_STAGES and bool(_phase_visits(project_id, _VISIT_STAGES[key]))
 
 
 def _current_stage(project_id: int, statuses: dict) -> str:
-    return next((title for key, title, *_ in _LIFECYCLE if not _stage_settled(project_id, key, statuses[key])),
+    """Before the PO: the first open Phase 1 stage. After the PO: the first open Phase 2 stage."""
+    if _po_status(project_id) == "Lost":
+        return _PO_LOST
+    keys = _PHASE_2 if _po_received(project_id) else _PHASE_1
+    return next((_STAGE_TITLES[key] for key in keys if not _stage_settled(project_id, key, statuses[key])),
                 "Completed")
 
 
@@ -1325,6 +1408,23 @@ def _stage_summary(project: dict, key: str) -> None:
     elif key == "procurement":
         st.caption(f"Cost entries for this project: **{len(_expenses(pid))}** · spent "
                    f"**{_money(_actual_cost(pid))}** · manage them on **Procurement**.")
+    elif key == "budget":
+        budget = float(_stage(pid, "budget").get("budget_amount") or 0)
+        if budget:
+            spent = _actual_cost(pid)
+            st.caption(f"Approved budget **{_money(budget)}** · spent so far **{_money(spent)}** "
+                       f"({spent / budget * 100:.0f}%)")
+    elif key == "detailed_design":
+        items = _design_items(pid)
+        approved = sum(item["status"] == "Approved" for item in items)
+        st.caption(f"Design items: **{len(items)}** · approved **{approved}** · manage them on **Design & reviews**. "
+                   "Mark this stage *Not applicable* if the design was finished before the PO.")
+    elif key == "delivery_testing":
+        rows = _deliveries(pid)
+        done = sum(r["result"] in {"Completed / passed", "Accepted by client"} for r in rows)
+        issues = sum(r["result"] in {"Issues found", "Rejected"} for r in rows)
+        st.caption(f"Delivery / testing entries: **{len(rows)}** · completed **{done}** · open issues **{issues}** · "
+                   "manage them on **Delivery & testing**.")
 
 
 def _field_widget(spec: tuple, current, key: str, project_id: int):
@@ -1465,7 +1565,11 @@ def _site_visit_card(project: dict, visits: list, visit: dict, number: int) -> N
             cols = st.columns(2)
             when = cols[0].date_input("Visit date", value=visit.get("date"), format="DD/MM/YYYY", key=k("date"))
             by = cols[1].text_input("Visited by", value=visit.get("by", ""), key=k("by")).strip()
-            purpose = st.text_input("Purpose", value=visit.get("purpose", ""), key=k("purpose")).strip()
+            cols = st.columns([3, 1])
+            purpose = cols[0].text_input("Purpose", value=visit.get("purpose", ""), key=k("purpose")).strip()
+            phases = ["Before PO", "After PO"]
+            phase = cols[1].selectbox("Phase", phases, index=phases.index(_visit_phase(project["id"], visit)),
+                                      key=k("phase"))
             notes = st.text_area("Observations / notes", value=visit.get("notes", ""), height=80,
                                  key=k("notes")).strip()
             uploads = st.file_uploader("Attach more files from PC", accept_multiple_files=True, key=k("files"))
@@ -1481,56 +1585,64 @@ def _site_visit_card(project: dict, visits: list, visit: dict, number: int) -> N
         if not by or not purpose:
             st.error("Enter who visited and the purpose of the visit.")
             return
-        visit.update(date=when, by=by, purpose=purpose, notes=notes)
+        visit.update(date=when, by=by, purpose=purpose, notes=notes, phase=phase)
         files.extend(_files_from_upload(uploads))
         editing.discard(vid)
+        _visits_started(project["id"])
+        _sync_project_progress(project["id"])
         _reset_form(form)
         _notify(f"{project['project']} · site visit {number} saved")
 
 
-def _set_site_visits_status(project_id: int, status: str) -> None:
-    record = _stage(project_id, "site_visits")
+def _set_site_visits_status(project_id: int, key: str, status: str) -> None:
+    record = _stage(project_id, key)
     record["status"] = status
     if status == "Done" and not record.get("date"):
         record["date"] = date.today()
     _sync_project_progress(project_id)
-    st.session_state.projectflow_notice = f"Site visits · {status.lower()}"
+    st.session_state.projectflow_notice = f"{_STAGE_TITLES[key]} · {status.lower()}"
     _save_changes()
 
 
-def _site_visits_status(project: dict, record: dict) -> None:
+def _site_visits_status(project: dict, key: str, record: dict) -> None:
     pid = project["id"]
     status = record.get("status", "Not started")
+    has_visits = bool(_phase_visits(pid, _VISIT_STAGES[key]))
     if status == "Done":
-        st.caption("All site visits are done.")
-        st.button("Reopen site visits", icon=":material/undo:", key=f"visits_reopen_{pid}",
-                  on_click=_set_site_visits_status, args=(pid, "In progress" if record.get("visits") else "Not started"))
-    elif record.get("visits"):
-        st.button("Mark site visits done", icon=":material/task_alt:", key=f"visits_done_{pid}",
-                  on_click=_set_site_visits_status, args=(pid, "Done"))
+        st.caption("All visits of this stage are done.")
+        st.button("Reopen", icon=":material/undo:", key=f"visits_reopen_{pid}_{key}",
+                  on_click=_set_site_visits_status, args=(pid, key, "In progress" if has_visits else "Not started"))
+    elif has_visits:
+        st.button(f"Mark {_STAGE_TITLES[key].lower()} done", icon=":material/task_alt:", key=f"visits_done_{pid}_{key}",
+                  on_click=_set_site_visits_status, args=(pid, key, "Done"))
 
 
 def _visits_started(project_id: int) -> None:
-    """Once a site visit is recorded, the Site visits stage is at least In progress."""
-    record = _lifecycle(project_id).get("site_visits")
-    if record and record.get("visits") and record.get("status", "Not started") == "Not started":
-        record["status"] = "In progress"
+    """Once a visit of a phase is recorded, that phase's visits stage is at least In progress."""
+    changed = False
+    for key, phase in _VISIT_STAGES.items():
+        if _phase_visits(project_id, phase) and _stage_status(project_id, key) == "Not started":
+            _stage(project_id, key)["status"] = "In progress"
+            changed = True
+    if changed:
         _sync_project_progress(project_id)
 
 
-def _site_visits(project: dict) -> None:
+def _site_visits(project: dict, key: str = "site_visits") -> None:
     pid = project["id"]
+    phase = _VISIT_STAGES[key]
     visits = _stage(pid, "site_visits").setdefault("visits", [])
-    st.markdown(f"**Visits ({len(visits)})**")
-    if not visits:
-        st.caption("No site visits yet.")
-    for index, visit in enumerate(visits, start=1):
+    shown = _phase_visits(pid, phase)
+    st.markdown(f"**Visits {phase} ({len(shown)})**")
+    if not shown:
+        st.caption("No visits yet.")
+    for index, visit in enumerate(shown, start=1):
         _site_visit_card(project, visits, visit, index)
-    form = f"site_visit_{pid}"
+    form = f"site_visit_{pid}_{key}"
     adding = st.session_state.setdefault("projectflow_adding_visit", set())
-    if pid not in adding:
+    if (pid, key) not in adding:
         st.button("Add site visit", icon=":material/add:", key=f"{form}_open",
-                  on_click=adding.add, args=(pid,))
+                  on_click=adding.add, args=((pid, key),))
         return
     version = _form_version(form)
     with st.form(f"{form}_{version}"):
@@ -1546,7 +1658,7 @@ def _site_visits(project: dict) -> None:
             submitted = st.form_submit_button("Save visit", type="primary", icon=":material/save:")
             cancelled = st.form_submit_button("Cancel", icon=":material/close:")
     if cancelled:
-        adding.discard(pid)
+        adding.discard((pid, key))
         _reset_form(form)
         st.rerun()
     if submitted:
@@ -1554,8 +1666,8 @@ def _site_visits(project: dict) -> None:
             st.error("Enter who visited and the purpose of the visit.")
             return
         visits.append({"id": uuid.uuid4().hex, "date": when, "by": by, "purpose": purpose, "notes": notes,
-                       "attachments": _files_from_upload(uploads)})
-        adding.discard(pid)
+                       "phase": phase, "attachments": _files_from_upload(uploads)})
+        adding.discard((pid, key))
         _visits_started(pid)
         _reset_form(form)
         _notify(f"{project['project']} · site visit added · {purpose}")
@@ -1580,42 +1692,55 @@ def _tracker() -> None:
     _visits_started(pid)  # visits saved before this rule existed
 
     statuses = {key: _stage_status(pid, key) for key, *_ in _LIFECYCLE}
-    closed = sum(_stage_settled(pid, key, status) for key, status in statuses.items())
     current = _current_stage(pid, statuses)
     po = _stage(pid, "po")
+    po_status = _po_status(pid)
     metrics = st.columns(2)
     metrics[0].metric("Current stage", current)
-    metrics[1].metric("PO", po.get("po_status", "Awaiting"),
-                      _money(po["po_value"]) if po.get("po_value") else None, delta_color="off")
+    metrics[1].metric("PO", po_status, _money(po["po_value"]) if po.get("po_value") else None, delta_color="off")
     _cost_heads(pid)
     st.caption("Add what is spent on the **Procurement** page.")
-    st.progress(closed / len(_LIFECYCLE), text=f"{closed} of {len(_LIFECYCLE)} stages closed")
 
     with st.expander("Summary", icon=":material/table_chart:"):
         _tracker_summary_table(pid, statuses)
 
-    st.subheader("Stages")
     editing = _stage_editing()
-    for number, (key, title, date_label, person_label, fields) in enumerate(_LIFECYCLE, start=1):
-        status = statuses[key]
-        panel = f"stage_panel_{pid}_{key}"
-        with st.expander(f"{number}. {title}  —  {status}", icon=_STATUS_ICONS[status],
-                         expanded=_open_stages().get(panel, title == current), key=panel,
-                         on_change=_remember_stage_panel, args=(panel,)):
-            _stage_summary(project, key)
-            record = _lifecycle(pid).get(key, {})
-            if key == "site_visits":  # no stage form here: the visits drive this stage
-                _site_visits(project)
-                _site_visits_status(project, record)
-                _attachment_list(record.get("attachments", []), f"stage_{pid}_{key}")
+    number = 0
+    for phase_title, keys in _PHASES:
+        settled = sum(_stage_settled(pid, key, statuses[key]) for key in keys)
+        st.subheader(phase_title)
+        st.progress(settled / len(keys), text=f"{settled} of {len(keys)} stages closed")
+        if keys is _PHASE_2 and not _po_received(pid):
+            started = any(statuses[key] != "Not started" for key in _PHASE_2) or _phase_visits(pid, "After PO")
+            if po_status == "Lost":
+                st.error("The PO was lost, so this project will not go into execution.", icon=":material/block:")
                 continue
-            _attachment_list(record.get("attachments", []), f"stage_{pid}_{key}")
-            if (pid, key) in editing:
-                _stage_form(project, key, title, date_label, person_label, fields)
-            else:
-                _stage_details(record, date_label, person_label, fields)
-                st.button("Edit stage", icon=":material/edit:", key=f"stage_edit_{pid}_{key}",
-                          on_click=editing.add, args=((pid, key),))
+            if not started:
+                st.info("Waiting for the PO. These stages open once **Purchase order (PO) → PO status** is "
+                        "set to **Received**.", icon=":material/hourglass_top:")
+                continue
+        for key in keys:
+            number += 1
+            _, title, date_label, person_label, fields = next(spec for spec in _LIFECYCLE if spec[0] == key)
+            status = statuses[key]
+            panel = f"stage_panel_{pid}_{key}"
+            with st.expander(f"{number}. {title}  —  {status}", icon=_STATUS_ICONS[status],
+                             expanded=_open_stages().get(panel, title == current), key=panel,
+                             on_change=_remember_stage_panel, args=(panel,)):
+                _stage_summary(project, key)
+                record = _lifecycle(pid).get(key, {})
+                if key in _VISIT_STAGES:  # no stage form here: the visits drive this stage
+                    _site_visits(project, key)
+                    _site_visits_status(project, key, record)
+                    _attachment_list(record.get("attachments", []), f"stage_{pid}_{key}")
+                    continue
+                _attachment_list(record.get("attachments", []), f"stage_{pid}_{key}")
+                if (pid, key) in editing:
+                    _stage_form(project, key, title, date_label, person_label, fields)
+                else:
+                    _stage_details(record, date_label, person_label, fields)
+                    st.button("Edit stage", icon=":material/edit:", key=f"stage_edit_{pid}_{key}",
+                              on_click=editing.add, args=((pid, key),))
 
 
 def _tracker_summary_table(pid: int, statuses: dict) -> None:
@@ -2022,11 +2147,12 @@ def _delivery_testing() -> None:
     stage = _lifecycle(pid).get("delivery", {})
 
     cols = st.columns(4)
-    cols[0].metric("Delivery stage", stage.get("status", "Not started"))
+    cols[0].metric("Delivery & testing stage", _stage_status(pid, "delivery_testing"))
     cols[1].metric("Client acceptance", stage.get("acceptance") or "Pending")
     cols[2].metric("Completed / passed", str(sum(r["result"] in {"Completed / passed", "Accepted by client"} for r in rows)))
     cols[3].metric("Open issues", str(sum(r["result"] in {"Issues found", "Rejected"} for r in rows)))
-    st.caption("Delivery stage and client acceptance are set in the **Inquiry tracker** (stage 12, Delivery).")
+    st.caption("Delivery stage and client acceptance are set in the **Inquiry tracker** "
+               "(Phase 2 · Handover & client acceptance).")
 
     st.subheader(f"Delivery & testing log ({len(rows)})")
     if not rows:
