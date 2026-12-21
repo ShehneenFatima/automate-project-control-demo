@@ -170,6 +170,14 @@ def _load() -> None:
     st.session_state.projectflow_demo_data = data
     st.session_state.projectflow_snapshot = _record_rows(data)
     _merge_old_boq_approval(data)  # saved on the next sync
+    _release_site_visit_stage(data)
+
+
+def _release_site_visit_stage(data: dict) -> None:
+    """Projects left at "Site visits" while visits are going on move on to their real current stage."""
+    for row in data["projects"]:
+        if row.get("stage") == "Site visits" and data["lifecycle"].get(row["id"], {}).get("site_visits", {}).get("visits"):
+            _sync_project_progress(row["id"])
 
 
 def _merge_old_boq_approval(data: dict) -> None:
@@ -1028,17 +1036,28 @@ def _stage_status(project_id: int, key: str) -> str:
     return _lifecycle(project_id).get(key, {}).get("status", "Not started")
 
 
+def _stage_settled(project_id: int, key: str, status: str) -> bool:
+    """A stage no longer holding the project back. Site visits happen alongside the other work,
+    so once at least one visit is recorded they don't keep the project at that stage."""
+    if status in _CLOSED:
+        return True
+    return key == "site_visits" and bool(_lifecycle(project_id).get("site_visits", {}).get("visits"))
+
+
+def _current_stage(project_id: int, statuses: dict) -> str:
+    return next((title for key, title, *_ in _LIFECYCLE if not _stage_settled(project_id, key, statuses[key])),
+                "Completed")
+
+
 def _sync_project_progress(project_id: int) -> None:
     """Project stage = first open lifecycle stage; progress = share of closed stages."""
     row = next((r for r in _data()["projects"] if r["id"] == project_id), None)
     if row is None:
         return
-    statuses = [_stage_status(project_id, key) for key, *_ in _LIFECYCLE]
-    row["progress"] = round(sum(s in _CLOSED for s in statuses) / len(statuses) * 100)
-    row["stage"] = next(
-        (title for (key, title, *_), status in zip(_LIFECYCLE, statuses) if status not in _CLOSED),
-        "Completed",
-    )
+    statuses = {key: _stage_status(project_id, key) for key, *_ in _LIFECYCLE}
+    settled = sum(_stage_settled(project_id, key, status) for key, status in statuses.items())
+    row["progress"] = round(settled / len(statuses) * 100)
+    row["stage"] = _current_stage(project_id, statuses)
     # Let the Projects page rebuild these widgets from the new values.
     for field in ("stage", "progress"):
         st.session_state.pop(_field_key(project_id, field), None)
@@ -1561,8 +1580,8 @@ def _tracker() -> None:
     _visits_started(pid)  # visits saved before this rule existed
 
     statuses = {key: _stage_status(pid, key) for key, *_ in _LIFECYCLE}
-    closed = sum(status in _CLOSED for status in statuses.values())
-    current = next((title for key, title, *_ in _LIFECYCLE if statuses[key] not in _CLOSED), "Completed")
+    closed = sum(_stage_settled(pid, key, status) for key, status in statuses.items())
+    current = _current_stage(pid, statuses)
     po = _stage(pid, "po")
     metrics = st.columns(2)
     metrics[0].metric("Current stage", current)
