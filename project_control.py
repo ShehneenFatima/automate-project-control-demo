@@ -1294,15 +1294,41 @@ def _delete_site_visit(visits: list, visit_id: str) -> None:
     _save_changes()
 
 
+def _visit_editing() -> set:
+    return st.session_state.setdefault("projectflow_visit_editing", set())
+
+
 def _site_visit_card(project: dict, visits: list, visit: dict, number: int) -> None:
-    """One site visit, editable in place, with Save changes and Delete."""
+    """One site visit: a short summary with Edit and Delete; Edit opens the form with Save changes."""
     vid = visit.setdefault("id", uuid.uuid4().hex)
     form = f"visit_{vid}"
-    version = _form_version(form)
-    k = lambda name: f"{form}_{name}_{version}"
+    editing = _visit_editing()
+    when_text = visit["date"].strftime("%d %b %Y") if visit.get("date") else "No date"
+    files = visit.setdefault("attachments", [])
     with st.container(border=True):
-        when_text = visit["date"].strftime("%d %b %Y") if visit.get("date") else "No date"
-        st.markdown(f"**Visit {number} · {when_text} · {visit.get('by', '')}**")
+        if vid not in editing:
+            with st.container(horizontal=True, vertical_alignment="center"):
+                with st.container(width="stretch"):
+                    st.markdown(f"**Visit {number} · {when_text}** · {visit.get('by', '')}  \n{visit.get('purpose', '')}"
+                                + (f"  \n:gray[{visit['notes']}]" if visit.get("notes") else ""))
+                st.button("Edit", icon=":material/edit:", key=f"{form}_edit", on_click=editing.add, args=(vid,))
+                with st.popover("Delete", icon=":material/delete:", key=f"{form}_delete"):
+                    st.write(f"Delete **visit {number}** and its attachments? This can't be undone.")
+                    st.button("Yes, delete", type="primary", icon=":material/delete:", key=f"{form}_confirm",
+                              on_click=_delete_site_visit, args=(visits, vid))
+            if files:
+                engine = db.engine()
+                with st.container(horizontal=True, gap="small"):
+                    for file in files:
+                        st.download_button(
+                            file["name"], data=(lambda aid=file.get("id"): db.read_attachment(aid, engine)),
+                            file_name=file["name"], mime=file["type"], icon=":material/attach_file:",
+                            type="tertiary", on_click="ignore", key=f"{form}_dl_{file.get('id')}",
+                        )
+            return
+        version = _form_version(form)
+        k = lambda name: f"{form}_{name}_{version}"
+        st.markdown(f"**Edit visit {number}**")
         with st.form(f"{form}_form_{version}", border=False):
             cols = st.columns(2)
             when = cols[0].date_input("Visit date", value=visit.get("date"), format="DD/MM/YYYY", key=k("date"))
@@ -1311,18 +1337,21 @@ def _site_visit_card(project: dict, visits: list, visit: dict, number: int) -> N
             notes = st.text_area("Observations / notes", value=visit.get("notes", ""), height=80,
                                  key=k("notes")).strip()
             uploads = st.file_uploader("Attach more files from PC", accept_multiple_files=True, key=k("files"))
-            saved = st.form_submit_button("Save changes", type="primary", icon=":material/save:")
-        with st.popover("Delete visit", icon=":material/delete:", key=f"{form}_delete"):
-            st.write(f"Delete **visit {number}** and its attachments? This can't be undone.")
-            st.button("Yes, delete", type="primary", icon=":material/delete:", key=f"{form}_confirm",
-                      on_click=_delete_site_visit, args=(visits, vid))
-        _attachment_list(visit.setdefault("attachments", []), f"visit_{vid}")
+            with st.container(horizontal=True):
+                saved = st.form_submit_button("Save changes", type="primary", icon=":material/save:")
+                cancelled = st.form_submit_button("Cancel", icon=":material/close:")
+        _attachment_list(files, f"visit_{vid}")
+    if cancelled:
+        editing.discard(vid)
+        _reset_form(form)
+        st.rerun()
     if saved:
         if not by or not purpose:
             st.error("Enter who visited and the purpose of the visit.")
             return
         visit.update(date=when, by=by, purpose=purpose, notes=notes)
-        visit["attachments"].extend(_files_from_upload(uploads))
+        files.extend(_files_from_upload(uploads))
+        editing.discard(vid)
         _reset_form(form)
         _notify(f"{project['project']} · site visit {number} saved")
 
@@ -1360,7 +1389,7 @@ def _site_visits(project: dict) -> None:
         uploads = st.file_uploader("Attach files from PC (photos, reports)", accept_multiple_files=True,
                                    key=f"{form}_files_{version}")
         with st.container(horizontal=True):
-            submitted = st.form_submit_button("Add visit", type="primary", icon=":material/save:")
+            submitted = st.form_submit_button("Save visit", type="primary", icon=":material/save:")
             cancelled = st.form_submit_button("Cancel", icon=":material/close:")
     if cancelled:
         adding.discard(pid)
