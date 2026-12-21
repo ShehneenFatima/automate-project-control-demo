@@ -1579,12 +1579,17 @@ def _boq() -> None:
     lines = _boq_lines(pid)
     approver = _lifecycle(pid).get("boq", {}).get("approved_by", "")
 
-    metrics = st.columns(3)
-    metrics[0].metric("BOQ lines", str(len(lines)))
     entered = float(_lifecycle(pid).get("boq", {}).get("boq_total") or 0)
-    metrics[1].metric("BOQ total", _money(_boq_total(pid)),
-                      f"lines add up to {_money(_boq_lines_total(pid))}" if entered else None, delta_color="off")
-    metrics[2].metric("BOQ approved by", approver or "Not yet")
+    if lines:  # BOQ entered line by line
+        metrics = st.columns(3)
+        metrics[0].metric("BOQ lines", str(len(lines)))
+        metrics[1].metric("BOQ total", _money(_boq_total(pid)),
+                          f"lines add up to {_money(_boq_lines_total(pid))}" if entered else None, delta_color="off")
+        metrics[2].metric("BOQ approved by", approver or "Not yet")
+    else:  # usual case: the BOQ is an uploaded PDF / Excel file
+        metrics = st.columns(2)
+        metrics[0].metric("BOQ total", _money(_boq_total(pid)))
+        metrics[1].metric("BOQ approved by", approver or "Not yet")
     if not approver:
         st.caption("Record who approved the BOQ in the **Inquiry tracker** (stage 3, BOQ → Approved by).")
 
