@@ -148,7 +148,7 @@ with st.sidebar:
         [
             "Dashboard",
             "Projects",
-            "Inquiry tracker",
+            "Project Tracker",
             "Design & reviews",
             "BOQ",
             "Procurement",

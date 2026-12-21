@@ -1719,7 +1719,7 @@ def _remember_stage_panel(panel: str) -> None:
 
 
 def _tracker() -> None:
-    st.title("Inquiry tracker")
+    st.title("Project Tracker")
     st.write("Follow each inquiry from the first contact to delivery. Save each stage as it moves forward.")
     project = _select_project("tracker_project")
     if project is None:
@@ -1945,7 +1945,7 @@ def _boq() -> None:
         metrics[0].metric("BOQ total", _money(_boq_total(pid)))
         metrics[1].metric("BOQ approved by", approver or "Not yet")
     if not approver:
-        st.caption("Record who approved the BOQ in the **Inquiry tracker** (stage 3, BOQ → Approved by).")
+        st.caption("Record who approved the BOQ in the **Project Tracker** (stage 4, BOQ → Approved by).")
 
     record = _stage(pid, "boq")
     files = record.setdefault("attachments", [])
@@ -2184,7 +2184,7 @@ def _delivery_testing() -> None:
     cols[1].metric("Client acceptance", stage.get("acceptance") or "Pending")
     cols[2].metric("Completed / passed", str(sum(r["result"] in {"Completed / passed", "Accepted by client"} for r in rows)))
     cols[3].metric("Open issues", str(sum(r["result"] in {"Issues found", "Rejected"} for r in rows)))
-    st.caption("Delivery stage and client acceptance are set in the **Inquiry tracker** "
+    st.caption("Delivery stage and client acceptance are set in the **Project Tracker** "
                "(Phase 2 · Delivery, testing & handover).")
 
     st.subheader(f"Delivery & testing log ({len(rows)})")
@@ -2413,7 +2413,7 @@ def render(view: str) -> None:
         _dashboard()
     elif view == "Projects":
         _projects()
-    elif view == "Inquiry tracker":
+    elif view in ("Project Tracker", "Inquiry tracker"):
         _tracker()
     elif view == "BOQ":
         _boq()
