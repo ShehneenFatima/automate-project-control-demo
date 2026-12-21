@@ -873,7 +873,8 @@ _LIFECYCLE = [
     ("submission", "Proposal submission", "Submission date", "Submitted by", [
         ("submitted_to", "Submitted to", "text"),
         ("proposal_ref", "Proposal reference", "text"),
-        ("quoted_value", "Quoted value (PKR)", "money"),
+        ("quoted_ex_gst", "Quoted price without GST (PKR)", "money"),
+        ("quoted_value", "Quoted price with GST (PKR)", "money"),
     ]),
     ("po", "Purchase order (PO)", "PO date", "Followed up by", [
         ("po_status", "PO status", "select", ["Awaiting", "Received", "On hold", "Lost"]),
@@ -934,7 +935,7 @@ def _stage_date(project_id: int, key: str) -> str:
     return when.strftime("%d %b %Y") if when else ""
 
 
-_GST_RATE = 18.0  # standard sales tax rate in Pakistan, used only for the hint
+_GST_RATE = 18.0  # standard sales tax rate in Pakistan
 
 
 def _quoted_price(cost: float, margin_pct: float) -> float:
@@ -969,7 +970,18 @@ def _actual_cost(project_id: int) -> float:
 
 
 def _quoted_cost(project_id: int) -> float:
-    return float(_stage(project_id, "submission").get("quoted_value") or 0)
+    """The quoted price without GST (GST is paid by the client, so it is not part of our price)."""
+    record = _stage(project_id, "submission")
+    ex_gst = float(record.get("quoted_ex_gst") or 0)
+    if ex_gst:
+        return ex_gst
+    return float(record.get("quoted_value") or 0) / (1 + _GST_RATE / 100)
+
+
+def _quoted_with_gst(project_id: int) -> float:
+    record = _stage(project_id, "submission")
+    with_gst = float(record.get("quoted_value") or 0)
+    return with_gst or float(record.get("quoted_ex_gst") or 0) * (1 + _GST_RATE / 100)
 
 
 def _cost_heads(project_id: int) -> None:
@@ -979,12 +991,15 @@ def _cost_heads(project_id: int) -> None:
     cols[0].metric("BOQ cost", _money(boq),
                    f"{_signed(actual - boq)} spent vs BOQ" if actual and boq else None,
                    delta_color="inverse" if actual and boq else "off")
-    cols[1].metric("Quoted cost (with profit)", _money(quoted),
+    cols[1].metric("Quoted price (without GST)", _money(quoted),
                    f"{_signed(quoted - boq)} vs BOQ" if quoted and boq else None, delta_color="off")
+    if quoted:
+        with_gst = _quoted_with_gst(project_id)
+        cols[1].caption(f"With GST: **{_money(with_gst)}** · GST **{_money(with_gst - quoted)}** is paid by the client")
     cols[2].metric("Actual cost spent", _money(actual), f"{len(_expenses(project_id))} expense entries",
                    delta_color="off", delta_arrow="off")
     profit = quoted - actual
-    cols[3].metric("Profit (quoted − spent)", (_signed(profit) if quoted else "—"),
+    cols[3].metric("Profit (quoted without GST − spent)", (_signed(profit) if quoted else "—"),
                    f"{profit / actual * 100:.1f}% on cost spent" if quoted and actual else None,
                    delta_color="normal" if profit >= 0 else "inverse")
 
@@ -1169,7 +1184,11 @@ def _stage_summary(project: dict, key: str) -> None:
         cost = _stage(pid, "cost_sheet").get("total_cost", 0.0)
         margin = _stage(pid, "margin").get("margin_pct", 0.0)
         if cost:
-            st.caption(f"Suggested quote from the cost sheet and margin: **{_money(_quoted_price(cost, margin))}**")
+            suggested = _quoted_price(cost, margin)
+            st.caption(f"Suggested quote from the cost sheet and margin: **{_money(suggested)}** without GST · "
+                       f"**{_money(suggested * (1 + _GST_RATE / 100))}** with {_GST_RATE:g}% GST")
+        st.caption("Enter the price without GST (our price). If you only enter the price with GST, "
+                   f"the price without GST is worked out at {_GST_RATE:g}%.")
     elif key == "procurement":
         rows = [row for row in _data()["procurement"] if row.get("project") == project["project"]]
         st.caption(f"Purchase requests / orders for this project: **{len(rows)}** · value "
