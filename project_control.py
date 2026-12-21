@@ -991,7 +991,7 @@ def _delete_expense(expense_id: str) -> None:
     for file in row.get("attachments", []):
         if file.get("id"):
             db.delete_attachment(file["id"])
-    st.session_state.projectflow_notice = f"Expense deleted · {row['description']} · {_money(row['amount'])}"
+    st.session_state.projectflow_notice = f"Expense deleted · {row.get('item') or row['description']} · {_money(row['amount'])}"
     _save_changes()
 
 
@@ -1008,19 +1008,20 @@ def _edit_expense(expense_id: str) -> None:
         amount = cols[2].number_input("Amount spent (PKR)", min_value=0.0, step=1000.0, value=float(row["amount"]),
                                       format="%.0f")
         cols = st.columns(2)
-        description = cols[0].text_input("Description", value=row["description"])
+        item = cols[0].text_input("Item / material name", value=row.get("item", ""))
         paid_to = cols[1].text_input("Paid to (supplier / person)", value=row.get("paid_to", ""))
+        description = st.text_input("Description", value=row["description"])
         notes = st.text_area("Notes", value=row.get("notes", ""), height=80)
         saved = st.form_submit_button("Save changes", type="primary", icon=":material/save:")
     st.markdown("**Receipts / bills**")
     _files_panel(row.setdefault("attachments", []), f"expense_dialog_{row['id']}")
     if saved:
-        if not description.strip() or amount <= 0:
-            st.error("Enter a description and an amount above zero.")
+        if not (item.strip() or description.strip()) or amount <= 0:
+            st.error("Enter the item / material name (or a description) and an amount above zero.")
         else:
-            row.update(date=when, category=(category or "Other").strip(), amount=amount,
+            row.update(date=when, category=(category or "Other").strip(), amount=amount, item=item.strip(),
                        description=description.strip(), paid_to=paid_to.strip(), notes=notes.strip())
-            _notify(f"Expense updated · {row['description']}")
+            _notify(f"Expense updated · {row.get('item') or row['description']}")
 
 
 def _costs() -> None:
@@ -1047,37 +1048,39 @@ def _costs() -> None:
     if not rows:
         st.info("No expenses recorded for this project yet. Add what is spent below.")
     else:
-        widths = [1.1, 1.6, 2.6, 1.8, 1.4, 0.7, 0.5, 0.5]
-        header = st.columns(widths, vertical_alignment="bottom")
-        for col, label in zip(header, ["Date", "Head", "Description", "Paid to", "Amount", "Files"]):
-            col.markdown(f"**{label}**")
+        by_head: dict[str, list] = {}
         for row in rows:
-            cols = st.columns(widths, vertical_alignment="center")
-            cols[0].write(row["date"].strftime("%d %b %Y") if row.get("date") else "—")
-            cols[1].write(row["category"])
-            cols[2].write(row["description"] + (f"  \n:gray[{row['notes']}]" if row.get("notes") else ""))
-            cols[3].write(row.get("paid_to") or "—")
-            cols[4].write(f"**{_money(row['amount'])}**")
-            cols[5].write(str(len(row.get("attachments", []))) if row.get("attachments") else "—")
-            if cols[6].button("", icon=":material/edit:", help="Edit this expense", type="tertiary",
-                              key=f"expense_edit_{row['id']}"):
-                _edit_expense(row["id"])
-            with cols[7].popover("", icon=":material/delete:", help="Delete this expense", type="tertiary",
-                                 key=f"expense_delete_{row['id']}"):
-                st.write(f"Delete **{row['description']}** ({_money(row['amount'])})?")
-                st.button("Yes, delete", type="primary", icon=":material/delete:", key=f"expense_confirm_{row['id']}",
-                          on_click=_delete_expense, args=(row["id"],))
-        by_head: dict[str, float] = {}
-        for row in rows:
-            by_head[row["category"]] = by_head.get(row["category"], 0) + float(row["amount"])
-        st.caption("By head: " + " · ".join(f"{head} **{_money(total)}**" for head, total in
-                                            sorted(by_head.items(), key=lambda item: -item[1])))
+            by_head.setdefault(row["category"], []).append(row)
+        widths = [1.1, 2.2, 2.4, 1.8, 1.4, 0.6, 0.5, 0.5]
+        for head, head_rows in by_head.items():
+            subtotal = sum(float(r["amount"]) for r in head_rows)
+            with st.container(border=True):
+                st.markdown(f"**{head}** · {len(head_rows)} item(s) · subtotal **{_money(subtotal)}**")
+                header = st.columns(widths, vertical_alignment="bottom")
+                for col, label in zip(header, ["Date", "Item / material", "Description", "Paid to", "Amount", "Files"]):
+                    col.caption(label)
+                for row in head_rows:
+                    cols = st.columns(widths, vertical_alignment="center")
+                    cols[0].write(row["date"].strftime("%d %b %Y") if row.get("date") else "—")
+                    cols[1].write(f"**{row['item']}**" if row.get("item") else "—")
+                    cols[2].write(row["description"] + (f"  \n:gray[{row['notes']}]" if row.get("notes") else ""))
+                    cols[3].write(row.get("paid_to") or "—")
+                    cols[4].write(f"**{_money(row['amount'])}**")
+                    cols[5].write(str(len(row.get("attachments", []))) if row.get("attachments") else "—")
+                    if cols[6].button("", icon=":material/edit:", help="Edit this expense", type="tertiary",
+                                      key=f"expense_edit_{row['id']}"):
+                        _edit_expense(row["id"])
+                    with cols[7].popover("", icon=":material/delete:", help="Delete this expense", type="tertiary",
+                                         key=f"expense_delete_{row['id']}"):
+                        st.write(f"Delete **{row.get('item') or row['description']}** ({_money(row['amount'])})?")
+                        st.button("Yes, delete", type="primary", icon=":material/delete:",
+                                  key=f"expense_confirm_{row['id']}", on_click=_delete_expense, args=(row["id"],))
         with_files = [row for row in rows if row.get("attachments")]
         if with_files:
             with st.expander(f"Receipts & bills ({sum(len(r['attachments']) for r in with_files)})",
                              icon=":material/receipt_long:"):
                 for row in with_files:
-                    st.markdown(f"**{row['description']}** · {_money(row['amount'])}")
+                    st.markdown(f"**{row.get('item') or row['description']}** · {_money(row['amount'])}")
                     _attachment_list(row["attachments"], f"expense_{row['id']}")
 
     form = f"expense_{pid}"
@@ -1092,22 +1095,24 @@ def _costs() -> None:
             index=None, placeholder="Select or type a head", accept_new_options=True, key=k("category"))
         amount = cols[2].number_input("Amount spent (PKR)", min_value=0.0, step=1000.0, format="%.0f", key=k("amount"))
         cols = st.columns(2)
-        description = cols[0].text_input("Description", key=k("description")).strip()
+        item = cols[0].text_input("Item / material name", placeholder="e.g. Basler camera, 16 mm lens, cable tray",
+                                  key=k("item")).strip()
         paid_to = cols[1].text_input("Paid to (supplier / person)", key=k("paid_to")).strip()
+        description = st.text_input("Description", key=k("description")).strip()
         notes = st.text_area("Notes", height=80, key=k("notes")).strip()
         uploads = st.file_uploader("Attach receipts / bills from PC", accept_multiple_files=True, key=k("files"))
         submitted = st.form_submit_button("Add expense", type="primary", icon=":material/add:")
     if submitted:
-        if not description or amount <= 0:
-            st.error("Enter a description and an amount above zero.")
+        if not (item or description) or amount <= 0:
+            st.error("Enter the item / material name (or a description) and an amount above zero.")
             return
         _data()["expenses"].append({
             "id": uuid.uuid4().hex, "project_id": pid, "date": when, "category": (category or "Other").strip(),
-            "description": description, "paid_to": paid_to, "amount": amount, "notes": notes,
+            "item": item, "description": description, "paid_to": paid_to, "amount": amount, "notes": notes,
             "attachments": _files_from_upload(uploads),
         })
         _reset_form(form)
-        _notify(f"{project['project']} · expense added · {description} · {_money(amount)}")
+        _notify(f"{project['project']} · expense added · {item or description} · {_money(amount)}")
 
 
 def _design_items(project_id: int) -> list[dict]:
