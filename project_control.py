@@ -683,6 +683,7 @@ def _remove_attachment(files: list, file_key: str) -> None:
         if removed.get("id"):
             db.delete_attachment(removed["id"])
         st.session_state.projectflow_notice = f"Attachment deleted · {removed['name']}"
+        _save_changes()
 
 
 def _rename_attachment(files: list, file_key: str, widget: str) -> None:
@@ -697,6 +698,7 @@ def _rename_attachment(files: list, file_key: str, widget: str) -> None:
     if new_name != file["name"]:
         st.session_state.projectflow_notice = f"Attachment renamed · {file['name']} → {new_name}"
         file["name"] = new_name
+        _save_changes()
 
 
 def _replace_attachment(files: list, file_key: str, widget: str) -> None:
@@ -710,6 +712,7 @@ def _replace_attachment(files: list, file_key: str, widget: str) -> None:
     if old.get("id"):
         db.delete_attachment(old["id"])
     st.session_state.projectflow_notice = f"Attachment replaced · {old['name']} → {new['name']}"
+    _save_changes()
 
 
 _PREVIEW_TEXT = (".txt", ".csv", ".log", ".json", ".md")
@@ -733,7 +736,33 @@ def _preview_attachment(name: str, mime: str, raw: bytes) -> None:
         st.code(raw.decode("utf-8", errors="replace")[:20000], language=None)
 
 
-def _attachment_list(files: list, key: str) -> None:
+def _save_uploads(files: list, group: str, widget: str) -> None:
+    added = _files_from_upload(st.session_state.get(widget))
+    if not added:
+        return
+    files.extend(added)
+    _reset_form(group)
+    st.session_state.projectflow_notice = f"{len(added)} file(s) saved · " + ", ".join(f["name"] for f in added)
+    _save_changes()
+    st.toast(st.session_state.projectflow_notice, icon=":material/check_circle:")
+
+
+def _files_panel(files: list, key: str) -> None:
+    """For edit windows: the saved files (download, rename, replace, delete) and an upload with its own Save."""
+    if files:
+        _attachment_list(files, key, preview=False)
+    else:
+        st.caption("No files attached yet.")
+    group = f"{key}_upload"
+    widget = f"{group}_{_form_version(group)}"
+    uploads = st.file_uploader("Add files from PC", accept_multiple_files=True, key=widget,
+                               help="Remove a wrong file with ✕ before saving.")
+    if uploads:
+        st.button(f"Save uploaded files ({len(uploads)})", type="primary", icon=":material/upload:",
+                  key=f"{group}_save", on_click=_save_uploads, args=(files, group, widget))
+
+
+def _attachment_list(files: list, key: str, preview: bool = True) -> None:
     """Each attachment with Download, Preview, Rename, Replace and Delete."""
     if not files:
         return
@@ -754,7 +783,7 @@ def _attachment_list(files: list, key: str) -> None:
                 "Download", data=fetch, file_name=file["name"], mime=file["type"],
                 icon=":material/download:", on_click="ignore", key=f"{wkey}_download",
             )
-            if _previewable(file):
+            if preview and _previewable(file):
                 if st.button("Preview", icon=":material/visibility:", key=f"{wkey}_preview"):
                     _preview_attachment(file["name"], file["type"], fetch())
             with st.popover("More", icon=":material/more_vert:", key=f"{wkey}_more"):
@@ -963,6 +992,7 @@ def _delete_expense(expense_id: str) -> None:
         if file.get("id"):
             db.delete_attachment(file["id"])
     st.session_state.projectflow_notice = f"Expense deleted · {row['description']} · {_money(row['amount'])}"
+    _save_changes()
 
 
 @st.dialog("Edit expense", width="large")
@@ -981,15 +1011,15 @@ def _edit_expense(expense_id: str) -> None:
         description = cols[0].text_input("Description", value=row["description"])
         paid_to = cols[1].text_input("Paid to (supplier / person)", value=row.get("paid_to", ""))
         notes = st.text_area("Notes", value=row.get("notes", ""), height=80)
-        uploads = st.file_uploader("Attach more receipts / bills from PC", accept_multiple_files=True)
         saved = st.form_submit_button("Save changes", type="primary", icon=":material/save:")
+    st.markdown("**Receipts / bills**")
+    _files_panel(row.setdefault("attachments", []), f"expense_dialog_{row['id']}")
     if saved:
         if not description.strip() or amount <= 0:
             st.error("Enter a description and an amount above zero.")
         else:
             row.update(date=when, category=(category or "Other").strip(), amount=amount,
                        description=description.strip(), paid_to=paid_to.strip(), notes=notes.strip())
-            row.setdefault("attachments", []).extend(_files_from_upload(uploads))
             _notify(f"Expense updated · {row['description']}")
 
 
@@ -1214,6 +1244,7 @@ def _delete_site_visit(visits: list, visit_id: str) -> None:
         if file.get("id"):
             db.delete_attachment(file["id"])
     st.session_state.projectflow_notice = f"Site visit deleted · {removed.get('purpose', '')}"
+    _save_changes()
 
 
 def _site_visit_card(project: dict, visits: list, visit: dict, number: int) -> None:
@@ -1895,15 +1926,15 @@ def _edit_design_item(item_id: int) -> None:
         revision = cols[0].text_input("Drawing no. / revision", value=item["revision"])
         lead = cols[1].text_input("Lead", value=item["lead"])
         status = cols[2].selectbox("Review status", _DESIGN_STATUS, index=_index_of(_DESIGN_STATUS, item["status"]))
-        uploads = st.file_uploader("Attach more drawings / files from PC", accept_multiple_files=True)
-        saved = st.form_submit_button("Save changes", type="primary")
+        saved = st.form_submit_button("Save changes", type="primary", icon=":material/save:")
+    st.markdown("**Drawings / files**")
+    _files_panel(item.setdefault("attachments", []), f"design_dialog_{item['id']}")
     if saved:
         if not discipline or not name.strip() or not lead.strip():
             st.error("Enter the type, the design item and its lead.")
         else:
             item.update(discipline=discipline.strip(), name=name.strip(), description=description.strip(),
                         revision=revision.strip(), lead=lead.strip(), status=status)
-            item["attachments"].extend(_files_from_upload(uploads))
             _notify(f"Design item updated · {item['name']}")
 
 
