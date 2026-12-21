@@ -1031,18 +1031,55 @@ def _stage_form(project: dict, key: str, title: str, date_label: str, person_lab
         _notify(f"{project['project']} · {title} · {status.lower()}")
 
 
+def _delete_site_visit(visits: list, visit_id: str) -> None:
+    index = next((i for i, v in enumerate(visits) if v.get("id") == visit_id), -1)
+    if index < 0:
+        return
+    removed = visits.pop(index)
+    for file in removed.get("attachments", []):
+        if file.get("id"):
+            db.delete_attachment(file["id"])
+    st.session_state.projectflow_notice = f"Site visit deleted · {removed.get('purpose', '')}"
+
+
+def _site_visit_card(project: dict, visits: list, visit: dict, number: int) -> None:
+    """One site visit, editable in place, with Save changes and Delete."""
+    vid = visit.setdefault("id", uuid.uuid4().hex)
+    form = f"visit_{vid}"
+    version = _form_version(form)
+    k = lambda name: f"{form}_{name}_{version}"
+    with st.container(border=True):
+        when_text = visit["date"].strftime("%d %b %Y") if visit.get("date") else "No date"
+        st.markdown(f"**Visit {number} · {when_text} · {visit.get('by', '')}**")
+        with st.form(f"{form}_form_{version}", border=False):
+            cols = st.columns(2)
+            when = cols[0].date_input("Visit date", value=visit.get("date"), format="DD/MM/YYYY", key=k("date"))
+            by = cols[1].text_input("Visited by", value=visit.get("by", ""), key=k("by")).strip()
+            purpose = st.text_input("Purpose", value=visit.get("purpose", ""), key=k("purpose")).strip()
+            notes = st.text_area("Observations / notes", value=visit.get("notes", ""), height=80,
+                                 key=k("notes")).strip()
+            uploads = st.file_uploader("Attach more files from PC", accept_multiple_files=True, key=k("files"))
+            saved = st.form_submit_button("Save changes", type="primary", icon=":material/save:")
+        with st.popover("Delete visit", icon=":material/delete:", key=f"{form}_delete"):
+            st.write(f"Delete **visit {number}** and its attachments? This can't be undone.")
+            st.button("Yes, delete", type="primary", icon=":material/delete:", key=f"{form}_confirm",
+                      on_click=_delete_site_visit, args=(visits, vid))
+        _attachment_list(visit.setdefault("attachments", []), f"visit_{vid}")
+    if saved:
+        if not by or not purpose:
+            st.error("Enter who visited and the purpose of the visit.")
+            return
+        visit.update(date=when, by=by, purpose=purpose, notes=notes)
+        visit["attachments"].extend(_files_from_upload(uploads))
+        _reset_form(form)
+        _notify(f"{project['project']} · site visit {number} saved")
+
+
 def _site_visits(project: dict) -> None:
     pid = project["id"]
     visits = _stage(pid, "site_visits").setdefault("visits", [])
-    for index, visit in enumerate(visits):
-        with st.container(border=True):
-            if st.button("Edit visit", icon=":material/edit:", type="tertiary", key=f"visit_edit_{pid}_{index}"):
-                _edit_site_visit(pid, index)
-            st.markdown(f"**Visit {index + 1} · {visit['date'].strftime('%d %b %Y') if visit['date'] else 'No date'}"
-                        f" · {visit['by']}**  \n{visit['purpose']}")
-            if visit["notes"]:
-                st.caption(visit["notes"])
-            _attachment_list(visit["attachments"], f"visit_{pid}_{index}")
+    for index, visit in enumerate(visits, start=1):
+        _site_visit_card(project, visits, visit, index)
     form = f"site_visit_{pid}"
     version = _form_version(form)
     with st.form(f"{form}_{version}"):
@@ -1059,7 +1096,7 @@ def _site_visits(project: dict) -> None:
         if not by or not purpose:
             st.error("Enter who visited and the purpose of the visit.")
             return
-        visits.append({"date": when, "by": by, "purpose": purpose, "notes": notes,
+        visits.append({"id": uuid.uuid4().hex, "date": when, "by": by, "purpose": purpose, "notes": notes,
                        "attachments": _files_from_upload(uploads)})
         _reset_form(form)
         _notify(f"{project['project']} · site visit added · {purpose}")
@@ -1698,25 +1735,6 @@ def _edit_boq_line(line_id: int) -> None:
                         description=description.strip(), make=make.strip(), qty=qty, unit=unit or "Nos", rate=rate)
             _notify(f"BOQ line updated · {line['description']}")
 
-
-@st.dialog("Edit site visit", width="large")
-def _edit_site_visit(project_id: int, index: int) -> None:
-    visit = _stage(project_id, "site_visits")["visits"][index]
-    with st.form("edit_site_visit"):
-        cols = st.columns(2)
-        when = cols[0].date_input("Visit date", value=visit["date"], format="DD/MM/YYYY")
-        by = cols[1].text_input("Visited by", value=visit["by"])
-        purpose = st.text_input("Purpose", value=visit["purpose"])
-        notes = st.text_area("Observations / notes", value=visit["notes"], height=90)
-        uploads = st.file_uploader("Attach more files from PC", accept_multiple_files=True)
-        saved = st.form_submit_button("Save changes", type="primary")
-    if saved:
-        if not by.strip() or not purpose.strip():
-            st.error("Enter who visited and the purpose of the visit.")
-        else:
-            visit.update(date=when, by=by.strip(), purpose=purpose.strip(), notes=notes.strip())
-            visit["attachments"].extend(_files_from_upload(uploads))
-            _notify(f"Site visit updated · {visit['purpose']}")
 
 
 # ---------------------------------------------------------------------------
