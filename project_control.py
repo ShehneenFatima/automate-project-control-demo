@@ -1649,19 +1649,38 @@ def _boq() -> None:
 
 
 def _boq_total_form(project: dict, record: dict) -> None:
+    """The BOQ total typed from the uploaded file: shown as a saved entry, with Edit to change it."""
     pid = project["id"]
     form = f"boq_total_{pid}"
+    editing = st.session_state.setdefault("projectflow_boq_total_editing", set())
+    saved_total = float(record.get("boq_total") or 0)
+    if saved_total and pid not in editing:
+        with st.container(border=True, horizontal=True, vertical_alignment="center"):
+            with st.container(width="stretch"):
+                st.markdown(f":material/check_circle: **BOQ total (from the uploaded file) · {_money(saved_total)}**")
+            st.button("Edit", icon=":material/edit:", key=f"{form}_edit", on_click=editing.add, args=(pid,))
+        return
     version = _form_version(form)
     with st.form(f"{form}_{version}"):
         st.markdown("**BOQ total from the uploaded file**")
-        cols = st.columns([3, 1], vertical_alignment="bottom")
+        cols = st.columns([3, 1.4], vertical_alignment="bottom")
         total = cols[0].number_input("BOQ total (PKR)", min_value=0.0, step=10000.0, format="%.0f",
-                                     value=float(record.get("boq_total") or 0), key=f"{form}_value_{version}")
-        saved = cols[1].form_submit_button("Save total", type="primary", icon=":material/save:")
-    if saved:
-        record["boq_total"] = total
+                                     value=saved_total, key=f"{form}_value_{version}")
+        with cols[1].container(horizontal=True):
+            saved = st.form_submit_button("Save total", type="primary", icon=":material/save:")
+            cancelled = st.form_submit_button("Cancel", icon=":material/close:") if saved_total else False
+    if cancelled:
+        editing.discard(pid)
         _reset_form(form)
-        _notify(f"{project['project']} · BOQ total {_money(total)}")
+        st.rerun()
+    if saved:
+        if total <= 0:
+            st.error("Enter the BOQ total from the file.")
+            return
+        record["boq_total"] = total
+        editing.discard(pid)
+        _reset_form(form)
+        _notify(f"{project['project']} · BOQ total saved · {_money(total)}")
 
 
 def _boq_line_form(project: dict, items: dict, open_forms: dict) -> None:
