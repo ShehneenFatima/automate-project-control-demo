@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import base64
+import io
 import json
 import uuid
 from copy import deepcopy
 from datetime import date, datetime
+from pathlib import Path
 
 import pandas as pd
 import streamlit as st
@@ -668,41 +670,103 @@ def _files_from_upload(uploads) -> list[dict]:
     return files
 
 
-def _remove_attachment(files: list, index: int) -> None:
-    if 0 <= index < len(files):
+def _find_attachment(files: list, file_key: str) -> int:
+    return next((i for i, f in enumerate(files) if str(f.get("id") or i) == file_key), -1)
+
+
+def _remove_attachment(files: list, file_key: str) -> None:
+    index = _find_attachment(files, file_key)
+    if index >= 0:
         removed = files.pop(index)
         if removed.get("id"):
             db.delete_attachment(removed["id"])
-        st.session_state.projectflow_notice = f"Attachment removed · {removed['name']}"
+        st.session_state.projectflow_notice = f"Attachment deleted · {removed['name']}"
+
+
+def _rename_attachment(files: list, file_key: str, widget: str) -> None:
+    index = _find_attachment(files, file_key)
+    new_name = str(st.session_state.get(widget, "")).strip()
+    if index < 0 or not new_name:
+        return
+    file = files[index]
+    old_ext, new_ext = Path(file["name"]).suffix, Path(new_name).suffix
+    if old_ext and not new_ext:
+        new_name += old_ext  # keep the file type so it still opens on the PC
+    if new_name != file["name"]:
+        st.session_state.projectflow_notice = f"Attachment renamed · {file['name']} → {new_name}"
+        file["name"] = new_name
+
+
+def _replace_attachment(files: list, file_key: str, widget: str) -> None:
+    index = _find_attachment(files, file_key)
+    upload = st.session_state.get(widget)
+    if index < 0 or upload is None:
+        return
+    old = files[index]
+    new = _files_from_upload([upload])[0]
+    files[index] = new
+    if old.get("id"):
+        db.delete_attachment(old["id"])
+    st.session_state.projectflow_notice = f"Attachment replaced · {old['name']} → {new['name']}"
+
+
+_PREVIEW_TEXT = (".txt", ".csv", ".log", ".json", ".md")
+
+
+def _previewable(file: dict) -> bool:
+    return str(file.get("type", "")).startswith("image/") or file["name"].lower().endswith(_PREVIEW_TEXT)
+
+
+@st.dialog("Preview", width="large")
+def _preview_attachment(name: str, mime: str, raw: bytes) -> None:
+    st.caption(name)
+    if mime.startswith("image/"):
+        st.image(raw, width="stretch")
+    elif name.lower().endswith(".csv"):
+        try:
+            st.dataframe(pd.read_csv(io.BytesIO(raw)), hide_index=True)
+        except Exception:
+            st.code(raw.decode("utf-8", errors="replace")[:20000])
+    else:
+        st.code(raw.decode("utf-8", errors="replace")[:20000], language=None)
 
 
 def _attachment_list(files: list, key: str) -> None:
-    """Each attachment as a download button (saves the file to the PC) with a remove button."""
+    """Each attachment with Download, Preview, Rename, Replace and Delete."""
     if not files:
         return
     engine = db.engine()
+    st.markdown(f"**Attachments ({len(files)})**")
     for index, file in enumerate(files):
-        left, right = st.columns([12, 1], vertical_alignment="center")
-        left.download_button(
-            f"{file['name']}  ·  {_file_size(file['size'])}  ·  {file['uploaded'].strftime('%d %b %Y')}",
-            data=(lambda aid=file.get("id"), raw=file.get("data"): raw if raw is not None
-                  else db.read_attachment(aid, engine)),  # fetched only when clicked
-            file_name=file["name"],
-            mime=file["type"],
-            icon=":material/download:",
-            type="tertiary",
-            on_click="ignore",
-            key=f"{key}_download_{index}",
-        )
-        right.button(
-            "",
-            icon=":material/close:",
-            help="Remove this attachment",
-            type="tertiary",
-            key=f"{key}_remove_{index}",
-            on_click=_remove_attachment,
-            args=(files, index),
-        )
+        file_key = str(file.get("id") or index)
+        wkey = f"{key}_{file_key}"
+        fetch = (lambda aid=file.get("id"), raw=file.get("data"):
+                 raw if raw is not None else db.read_attachment(aid, engine))  # fetched only when needed
+        with st.container(border=True, horizontal=True, vertical_alignment="center", gap="small"):
+            details = f"{_file_size(file['size'])} · {file['uploaded'].strftime('%d %b %Y')}"
+            if file.get("by"):
+                details += f" · {file['by']}"
+            with st.container(width="stretch"):
+                st.markdown(f":material/attach_file: **{file['name']}**  \n:gray[{details}]")
+            st.download_button(
+                "Download", data=fetch, file_name=file["name"], mime=file["type"],
+                icon=":material/download:", on_click="ignore", key=f"{wkey}_download",
+            )
+            if _previewable(file):
+                if st.button("Preview", icon=":material/visibility:", key=f"{wkey}_preview"):
+                    _preview_attachment(file["name"], file["type"], fetch())
+            with st.popover("More", icon=":material/more_vert:", key=f"{wkey}_more"):
+                st.text_input("Rename file", value=file["name"], key=f"{wkey}_name")
+                st.button("Save name", icon=":material/edit:", key=f"{wkey}_rename",
+                          on_click=_rename_attachment, args=(files, file_key, f"{wkey}_name"))
+                st.divider()
+                st.file_uploader("Replace with another file from PC", key=f"{wkey}_new")
+                st.button("Replace file", icon=":material/swap_horiz:", key=f"{wkey}_replace",
+                          on_click=_replace_attachment, args=(files, file_key, f"{wkey}_new"))
+            with st.popover("Delete", icon=":material/delete:", key=f"{wkey}_delete"):
+                st.write(f"Delete **{file['name']}**? This can't be undone.")
+                st.button("Yes, delete", type="primary", icon=":material/delete:", key=f"{wkey}_confirm",
+                          on_click=_remove_attachment, args=(files, file_key))
 
 
 def _project_label(project: dict) -> str:
