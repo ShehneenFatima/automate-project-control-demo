@@ -490,11 +490,13 @@ def _procurement_table() -> None:
             ("PO / request no.", lambda r: r["po"]),
             ("Expected", lambda r: r["due"]),
             ("Value", lambda r: _money(r["value"])),
+            ("Approved by", lambda r: (r.get("approved_by") or "") + (f"  \n:gray[{_date_text(r['approved_on'])}]"
+                                                                       if r.get("approved_by") and r.get("approved_on") else "")),
             ("Received by", lambda r: r.get("receiver")),
             ("Status", lambda r: r["status"]),
             ("Files", lambda r: str(len(r["attachments"])) if r.get("attachments") else None),
         ],
-        [1.6, 2, 1.6, 1.3, 1.2, 1.1, 1.2, 1.6, 0.6],
+        [1.5, 1.9, 1.5, 1.2, 1.1, 1.1, 1.3, 1.1, 1.5, 0.5],
         _edit_purchase,
         "purchase",
     )
@@ -1642,14 +1644,23 @@ def _procurement() -> None:
                     "Received — inspection pending", "Received and inspected", "Overdue",
                 ],
             )
-            receiver = st.text_input("Received / updated by")
-            submitted = st.form_submit_button("Save status", type="primary")
+            cols = st.columns(3)
+            approved_by = cols[0].text_input("Approved by (budget approval)", placeholder="e.g. CEO name").strip()
+            approved_on = cols[1].date_input("Approval date", value=None, format="DD/MM/YYYY")
+            receiver = cols[2].text_input("Received / updated by")
+            submitted = st.form_submit_button("Save status", type="primary", icon=":material/save:")
         if submitted:
             row = options[selected]
+            approver = approved_by or row.get("approved_by", "")
             if receipt_status.startswith("Received") and not receiver.strip():
                 st.error("Enter who received the goods. The receipt is marked incomplete until a receiver is recorded.")
+            elif _approval_missing(receipt_status, approver):
+                st.error(_APPROVAL_ERROR)
             else:
                 row["status"] = receipt_status
+                if approved_by:
+                    row["approved_by"] = approved_by
+                    row["approved_on"] = approved_on or row.get("approved_on") or date.today()
                 if receiver.strip():
                     row["receiver"] = receiver.strip()
                 _notify(f"Purchase status updated · {row['item']} · {receipt_status}")
@@ -1664,6 +1675,9 @@ def _procurement() -> None:
         po = st.text_input("PO / request number (if any)")
         due = st.date_input("Expected delivery", value=None, format="DD/MM/YYYY")
         value = st.number_input("Estimated value (PKR)", min_value=0.0, step=1000.0, format="%.0f")
+        cols = st.columns(2)
+        approved_by = cols[0].text_input("Approved by (budget approval)", placeholder="Leave empty if not approved yet")
+        approved_on = cols[1].date_input("Approval date", value=None, format="DD/MM/YYYY")
         uploads = st.file_uploader("Attach files from PC (quotation, PO, invoice…)", accept_multiple_files=True)
         submitted = st.form_submit_button("Save request", type="primary", icon=":material/save:")
     if submitted:
@@ -1678,7 +1692,9 @@ def _procurement() -> None:
                     "po": po.strip(),
                     "due": due.strftime("%d %b %Y") if due else "To be confirmed",
                     "value": value,
-                    "status": "Request pending approval",
+                    "status": "PO approved" if approved_by.strip() else "Request pending approval",
+                    "approved_by": approved_by.strip(),
+                    "approved_on": (approved_on or date.today()) if approved_by.strip() else None,
                     "attachments": _files_from_upload(uploads),
                 }
             )
@@ -1825,6 +1841,13 @@ def _finance() -> None:
 # Entry lists with an Edit button on each row
 # ---------------------------------------------------------------------------
 
+def _approval_missing(status: str, approved_by: str) -> bool:
+    """Every purchase past "Request pending approval" needs the budget approver (the CEO) recorded."""
+    return status != "Request pending approval" and not approved_by.strip()
+
+
+_APPROVAL_ERROR = "Enter who approved this purchase (budget approval from the CEO) before moving it past pending approval."
+
 _PURCHASE_STATUS = [
     "Request pending approval", "PO approved", "In transit", "Awaiting delivery",
     "Received — inspection pending", "Received and inspected", "Overdue",
@@ -1877,9 +1900,11 @@ def _edit_purchase(index: int) -> None:
         po = cols[0].text_input("PO / request number", value=row["po"])
         due = cols[1].date_input("Expected delivery", value=_parse_date(row["due"]), format="DD/MM/YYYY")
         value = cols[2].number_input("Estimated value (PKR)", min_value=0.0, step=1000.0, value=float(row["value"]))
-        cols = st.columns(2)
+        cols = st.columns(3)
         status = cols[0].selectbox("Status", _PURCHASE_STATUS, index=_index_of(_PURCHASE_STATUS, row["status"]))
-        receiver = cols[1].text_input("Received / updated by", value=row.get("receiver", ""))
+        approved_by = cols[1].text_input("Approved by (budget approval)", value=row.get("approved_by", ""))
+        approved_on = cols[2].date_input("Approval date", value=row.get("approved_on"), format="DD/MM/YYYY")
+        receiver = st.text_input("Received / updated by", value=row.get("receiver", ""))
         saved = st.form_submit_button("Save changes", type="primary", icon=":material/save:")
     st.markdown("**Purchase documents**")
     _files_panel(row.setdefault("attachments", []), f"purchase_dialog_{row.get('id', index)}")
@@ -1888,9 +1913,13 @@ def _edit_purchase(index: int) -> None:
             st.error("Enter an item or service.")
         elif status.startswith("Received") and not receiver.strip():
             st.error("Enter who received the goods.")
+        elif _approval_missing(status, approved_by):
+            st.error(_APPROVAL_ERROR)
         else:
             row.update(project=project, item=item.strip(), supplier=supplier.strip() or "Supplier to be confirmed",
-                       po=po.strip(), due=_date_text(due), value=value, status=status, receiver=receiver.strip())
+                       po=po.strip(), due=_date_text(due), value=value, status=status, receiver=receiver.strip(),
+                       approved_by=approved_by.strip(),
+                       approved_on=(approved_on or date.today()) if approved_by.strip() else None)
             _notify(f"Purchase updated · {row['item']}")
 
 
