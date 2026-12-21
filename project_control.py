@@ -1356,6 +1356,28 @@ def _site_visit_card(project: dict, visits: list, visit: dict, number: int) -> N
         _notify(f"{project['project']} · site visit {number} saved")
 
 
+def _set_site_visits_status(project_id: int, status: str) -> None:
+    record = _stage(project_id, "site_visits")
+    record["status"] = status
+    if status == "Done" and not record.get("date"):
+        record["date"] = date.today()
+    _sync_project_progress(project_id)
+    st.session_state.projectflow_notice = f"Site visits · {status.lower()}"
+    _save_changes()
+
+
+def _site_visits_status(project: dict, record: dict) -> None:
+    pid = project["id"]
+    status = record.get("status", "Not started")
+    if status == "Done":
+        st.caption("All site visits are done.")
+        st.button("Reopen site visits", icon=":material/undo:", key=f"visits_reopen_{pid}",
+                  on_click=_set_site_visits_status, args=(pid, "In progress" if record.get("visits") else "Not started"))
+    elif record.get("visits"):
+        st.button("Mark site visits done", icon=":material/task_alt:", key=f"visits_done_{pid}",
+                  on_click=_set_site_visits_status, args=(pid, "Done"))
+
+
 def _visits_started(project_id: int) -> None:
     """Once a site visit is recorded, the Site visits stage is at least In progress."""
     record = _lifecycle(project_id).get("site_visits")
@@ -1439,10 +1461,12 @@ def _tracker() -> None:
         with st.expander(f"{number}. {title}  —  {status}", icon=_STATUS_ICONS[status],
                          expanded=title == current):
             _stage_summary(project, key)
-            if key == "site_visits":
-                _site_visits(project)
-                st.divider()
             record = _lifecycle(pid).get(key, {})
+            if key == "site_visits":  # no stage form here: the visits drive this stage
+                _site_visits(project)
+                _site_visits_status(project, record)
+                _attachment_list(record.get("attachments", []), f"stage_{pid}_{key}")
+                continue
             _attachment_list(record.get("attachments", []), f"stage_{pid}_{key}")
             if (pid, key) in editing:
                 _stage_form(project, key, title, date_label, person_label, fields)
