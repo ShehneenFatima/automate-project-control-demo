@@ -1084,10 +1084,15 @@ def _costs() -> None:
                     _attachment_list(row["attachments"], f"expense_{row['id']}")
 
     form = f"expense_{pid}"
+    adding = st.session_state.setdefault("projectflow_adding_expense", set())
+    if pid not in adding:
+        st.button("Add an expense", icon=":material/add:", type="primary", key=f"{form}_open",
+                  on_click=adding.add, args=(pid,))
+        return
     version = _form_version(form)
     k = lambda name: f"{form}_{name}_{version}"
     with st.form(f"{form}_form_{version}"):
-        st.markdown("**Add an expense**")
+        st.markdown("**New expense**")
         cols = st.columns(3)
         when = cols[0].date_input("Date", value=date.today(), format="DD/MM/YYYY", key=k("date"))
         category = cols[1].selectbox(
@@ -1101,7 +1106,13 @@ def _costs() -> None:
         description = st.text_input("Description", key=k("description")).strip()
         notes = st.text_area("Notes", height=80, key=k("notes")).strip()
         uploads = st.file_uploader("Attach receipts / bills from PC", accept_multiple_files=True, key=k("files"))
-        submitted = st.form_submit_button("Add expense", type="primary", icon=":material/add:")
+        with st.container(horizontal=True):
+            submitted = st.form_submit_button("Save expense", type="primary", icon=":material/save:")
+            closed = st.form_submit_button("Close", icon=":material/close:")
+    if closed:
+        adding.discard(pid)
+        _reset_form(form)
+        st.rerun()
     if submitted:
         if not (item or description) or amount <= 0:
             st.error("Enter the item / material name (or a description) and an amount above zero.")
@@ -1111,6 +1122,7 @@ def _costs() -> None:
             "item": item, "description": description, "paid_to": paid_to, "amount": amount, "notes": notes,
             "attachments": _files_from_upload(uploads),
         })
+        adding.discard(pid)
         _reset_form(form)
         _notify(f"{project['project']} · expense added · {item or description} · {_money(amount)}")
 
