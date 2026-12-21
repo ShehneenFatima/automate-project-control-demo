@@ -24,6 +24,7 @@ _INITIAL_DATA = {
     "design_items": [],
     "boq": [],
     "expenses": [],
+    "deliveries": [],
     "lifecycle": {},
     "activity": [],
 }
@@ -108,7 +109,7 @@ def _notify(message: str) -> None:
 # Database sync: every entry is one row; only changed entries are written
 # ---------------------------------------------------------------------------
 
-_LIST_COLLECTIONS = ["projects", "procurement", "transactions", "findings", "design_items", "boq", "expenses", "activity"]
+_LIST_COLLECTIONS = ["projects", "procurement", "transactions", "findings", "design_items", "boq", "expenses", "deliveries", "activity"]
 
 
 def _iter_attachments(value):
@@ -316,10 +317,15 @@ def _delete_project(project_id: int) -> None:
     data["design_items"] = [i for i in data["design_items"] if i["project_id"] != project_id]
     data["boq"] = [l for l in data["boq"] if l["project_id"] != project_id]
     data["expenses"] = [e for e in data["expenses"] if e.get("project_id") != project_id]
+    data["deliveries"] = [d for d in data["deliveries"] if d.get("project_id") != project_id]
     _editing().discard(project_id)
     st.session_state.projectflow_notice = f"{row['project'] or 'Blank project row'} deleted."
     if row.get("saved"):
         _log(f"Project deleted · {row['project']}")
+
+
+def _index_of(options: list, current, default: int | None = 0) -> int | None:
+    return options.index(current) if current in options else default
 
 
 def _with_current(options: list, current) -> list:
@@ -1385,7 +1391,6 @@ def _tracker() -> None:
     statuses = {key: _stage_status(pid, key) for key, *_ in _LIFECYCLE}
     closed = sum(status in _CLOSED for status in statuses.values())
     current = next((title for key, title, *_ in _LIFECYCLE if statuses[key] not in _CLOSED), "Completed")
-    cost = _stage(pid, "cost_sheet").get("total_cost", 0.0)
     po = _stage(pid, "po")
     metrics = st.columns(2)
     metrics[0].metric("Current stage", current)
@@ -1735,115 +1740,144 @@ def _boq_files_form(project: dict, record: dict, open_forms: dict) -> None:
         _notify(f"{project['project']} · BOQ files uploaded ({len(uploads)})")
 
 
-def _inspection() -> None:
-    st.title("Inspection & delivery")
-    st.write("Record site readiness, inspection locations, evidence, and results.")
-    findings = _data()["findings"]
-    left, right = st.columns(2)
-    with left:
-        st.subheader("Site work release")
-        permit_ok = st.checkbox(
-            "Required site permit approved by authorized personnel",
-            key="projectflow_permit",
-        )
-        safety_ok = st.checkbox(
-            "Project safety plan reviewed and approved",
-            key="projectflow_safety_plan",
-        )
-        team_ok = st.checkbox(
-            "Qualified team and calibrated equipment confirmed",
-            key="projectflow_team_ready",
-        )
-    with right:
-        st.subheader("Inspection summary")
-        cols = st.columns(3)
-        cols[0].metric("Locations recorded", str(len(findings)))
-        cols[1].metric("Passed", str(sum(row["result"] == "Pass" for row in findings)))
-        cols[2].metric("Need review", str(sum(row["result"] == "Finding requires review" for row in findings)))
+_DELIVERY_ACTIVITIES = ["Delivery / dispatch", "Installation", "Testing", "Factory acceptance test (FAT)",
+                        "Site acceptance test (SAT)", "Commissioning", "Training", "Handover"]
+_DELIVERY_RESULTS = ["Planned", "In progress", "Completed / passed", "Issues found", "Accepted by client", "Rejected"]
+_DELIVERY_BADGES = {"Planned": "gray", "In progress": "blue", "Completed / passed": "green", "Issues found": "orange",
+                    "Accepted by client": "green", "Rejected": "red"}
 
-    if permit_ok and safety_ok and team_ok:
-        st.success("Readiness checks are marked complete. Verify actual site authorization before real work.")
-        with st.form("inspection_finding_form", clear_on_submit=True):
-            st.subheader("Record an inspection location")
-            project = _project_picker("Project", "inspection_project")
-            location = st.text_input("Location / equipment ID")
-            inspector = st.text_input("Inspected by")
-            result = st.selectbox("Result", ["Pass", "Finding requires review", "Not accessible"])
-            evidence = st.text_input("Evidence reference (image / file name)")
-            notes = st.text_input("Notes")
-            submitted = st.form_submit_button("Save inspection record", type="primary")
-        if submitted:
-            missing = [
-                name
-                for name, value in (
-                    ("location ID", location),
-                    ("inspector", inspector),
-                    ("evidence reference", evidence),
-                )
-                if not value.strip()
-            ]
-            if missing:
-                st.error("Complete the required fields: " + ", ".join(missing) + ".")
-            else:
-                findings.append(
-                    {
-                        "project": project or "—",
-                        "location": location.strip(),
-                        "inspector": inspector.strip(),
-                        "result": result,
-                        "evidence": evidence.strip(),
-                        "notes": notes.strip(),
-                    }
-                )
-                _notify(f"Inspection record added · {location.strip()} · {result}")
-    else:
-        st.error("Site work is blocked until every required readiness check is confirmed.")
 
-    st.subheader("Recorded locations")
-    if findings:
-        _entry_rows(
-            findings,
-            [
-                ("Project", lambda r: r.get("project")),
-                ("Location", lambda r: r["location"]),
-                ("Inspected by", lambda r: r["inspector"]),
-                ("Result", lambda r: r["result"]),
-                ("Evidence", lambda r: r["evidence"]),
-                ("Notes", lambda r: r["notes"]),
-            ],
-            [1.5, 1.6, 1.4, 1.5, 1.6, 2.2],
-            _edit_finding,
-            "finding",
-        )
-    else:
-        st.info("No inspection records yet.")
+def _deliveries(project_id: int) -> list[dict]:
+    return [row for row in _data()["deliveries"] if row.get("project_id") == project_id]
+
+
+def _delete_delivery(entry_id: str) -> None:
+    rows = _data()["deliveries"]
+    row = next((r for r in rows if r["id"] == entry_id), None)
+    if row is None:
+        return
+    rows.remove(row)
+    for file in row.get("attachments", []):
+        if file.get("id"):
+            db.delete_attachment(file["id"])
+    st.session_state.projectflow_notice = f"Delivery / testing entry deleted · {row['activity']}"
+    _save_changes()
+
+
+def _delivery_fields(row: dict, key: str) -> dict:
+    """The fields of a delivery / testing entry (used by the add form and the edit window)."""
+    activities = _with_current(_merged_options(_DELIVERY_ACTIVITIES, {r["activity"] for r in _data()["deliveries"]}),
+                               row.get("activity"))
+    cols = st.columns(3)
+    when = cols[0].date_input("Date", value=row.get("date", date.today()), format="DD/MM/YYYY", key=f"{key}_date")
+    activity = cols[1].selectbox("Activity", activities, index=_index_of(activities, row.get("activity"), None),
+                                 placeholder="Select or type an activity", accept_new_options=True,
+                                 key=f"{key}_activity")
+    result = cols[2].selectbox("Status / result", _DELIVERY_RESULTS,
+                               index=_index_of(_DELIVERY_RESULTS, row.get("result", "Planned")), key=f"{key}_result")
+    description = st.text_input("What was delivered / tested", value=row.get("description", ""),
+                                placeholder="e.g. Trolley and camera system delivered to site", key=f"{key}_desc")
+    cols = st.columns(2)
+    done_by = cols[0].text_input("Done by (our team)", value=row.get("done_by", ""), key=f"{key}_by")
+    client = cols[1].text_input("Received / witnessed by (client)", value=row.get("client", ""), key=f"{key}_client")
+    notes = st.text_area("Notes / remarks", value=row.get("notes", ""), height=80, key=f"{key}_notes")
+    return {"date": when, "activity": (activity or "").strip(), "result": result, "description": description.strip(),
+            "done_by": done_by.strip(), "client": client.strip(), "notes": notes.strip()}
+
+
+@st.dialog("Edit delivery / testing entry", width="large")
+def _edit_delivery(entry_id: str) -> None:
+    row = next(r for r in _data()["deliveries"] if r["id"] == entry_id)
+    with st.form("edit_delivery"):
+        values = _delivery_fields(row, f"edit_delivery_{entry_id}")
+        saved = st.form_submit_button("Save changes", type="primary", icon=":material/save:")
+    st.markdown("**Reports / files**")
+    _files_panel(row.setdefault("attachments", []), f"delivery_dialog_{entry_id}")
+    if saved:
+        if not values["activity"]:
+            st.error("Select or type the activity.")
+        else:
+            row.update(values)
+            _notify(f"Delivery / testing entry updated · {row['activity']}")
+
+
+def _delivery_testing() -> None:
+    st.title("Delivery & testing")
+    st.write("Delivery, installation, testing, commissioning and handover of each project.")
+    project = _select_project("delivery_project")
+    if project is None:
+        return
+    pid = project["id"]
+    rows = _deliveries(pid)
+    stage = _lifecycle(pid).get("delivery", {})
+
+    cols = st.columns(4)
+    cols[0].metric("Delivery stage", stage.get("status", "Not started"))
+    cols[1].metric("Client acceptance", stage.get("acceptance") or "Pending")
+    cols[2].metric("Completed / passed", str(sum(r["result"] in {"Completed / passed", "Accepted by client"} for r in rows)))
+    cols[3].metric("Open issues", str(sum(r["result"] in {"Issues found", "Rejected"} for r in rows)))
+    st.caption("Delivery stage and client acceptance are set in the **Inquiry tracker** (stage 12, Delivery).")
+
+    st.subheader(f"Delivery & testing log ({len(rows)})")
+    if not rows:
+        st.info("Nothing recorded yet for this project.")
+    for row in sorted(rows, key=lambda r: r.get("date") or date.min):
+        with st.container(border=True):
+            with st.container(horizontal=True, vertical_alignment="center"):
+                with st.container(width="stretch"):
+                    when = row["date"].strftime("%d %b %Y") if row.get("date") else "No date"
+                    color = _DELIVERY_BADGES.get(row["result"], "gray")
+                    lines = [f"**{row['activity']}** · {when} · :{color}-badge[{row['result']}]"]
+                    if row.get("description"):
+                        lines.append(row["description"])
+                    people = [p for p in (f"By: {row['done_by']}" if row.get("done_by") else "",
+                                          f"Client: {row['client']}" if row.get("client") else "") if p]
+                    if people:
+                        lines.append(":gray[" + " · ".join(people) + "]")
+                    if row.get("notes"):
+                        lines.append(f":gray[{row['notes']}]")
+                    st.markdown("  \n".join(lines))
+                if st.button("Edit", icon=":material/edit:", key=f"delivery_edit_{row['id']}"):
+                    _edit_delivery(row["id"])
+                with st.popover("Delete", icon=":material/delete:", key=f"delivery_delete_{row['id']}"):
+                    st.write(f"Delete **{row['activity']}** ({when}) and its files? This can't be undone.")
+                    st.button("Yes, delete", type="primary", icon=":material/delete:",
+                              key=f"delivery_confirm_{row['id']}", on_click=_delete_delivery, args=(row["id"],))
+            _attachment_list(row.get("attachments", []), f"delivery_{row['id']}")
+
+    form = f"delivery_{pid}"
+    adding = st.session_state.setdefault("projectflow_adding_delivery", set())
+    if pid not in adding:
+        st.button("Add delivery / testing entry", icon=":material/add:", type="primary", key=f"{form}_open",
+                  on_click=adding.add, args=(pid,))
+        return
+    version = _form_version(form)
+    with st.form(f"{form}_{version}"):
+        st.markdown("**New delivery / testing entry**")
+        values = _delivery_fields({}, f"{form}_{version}")
+        uploads = st.file_uploader("Attach files from PC (test reports, delivery challan, photos)",
+                                   accept_multiple_files=True, key=f"{form}_files_{version}")
+        with st.container(horizontal=True):
+            submitted = st.form_submit_button("Save entry", type="primary", icon=":material/save:")
+            closed = st.form_submit_button("Close", icon=":material/close:")
+    if closed:
+        adding.discard(pid)
+        _reset_form(form)
+        st.rerun()
+    if submitted:
+        if not values["activity"]:
+            st.error("Select or type the activity.")
+            return
+        _data()["deliveries"].append({"id": uuid.uuid4().hex, "project_id": pid, **values,
+                                      "attachments": _files_from_upload(uploads)})
+        adding.discard(pid)
+        _reset_form(form)
+        _notify(f"{project['project']} · {values['activity']} · {values['result'].lower()}")
 
 
 # ---------------------------------------------------------------------------
 # Entry lists with an Edit button on each row
 # ---------------------------------------------------------------------------
-
-
-@st.dialog("Edit inspection record", width="large")
-def _edit_finding(index: int) -> None:
-    row = _data()["findings"][index]
-    with st.form("edit_finding"):
-        project = _project_picker("Project", "edit_finding_project", row.get("project", ""))
-        cols = st.columns(2)
-        location = cols[0].text_input("Location / equipment ID", value=row["location"])
-        inspector = cols[1].text_input("Inspected by", value=row["inspector"])
-        cols = st.columns(2)
-        result = cols[0].selectbox("Result", _INSPECTION_RESULTS, index=_index_of(_INSPECTION_RESULTS, row["result"]))
-        evidence = cols[1].text_input("Evidence reference", value=row["evidence"])
-        notes = st.text_input("Notes", value=row["notes"])
-        saved = st.form_submit_button("Save changes", type="primary")
-    if saved:
-        if not location.strip() or not inspector.strip() or not evidence.strip():
-            st.error("Location, inspector and evidence reference are required.")
-        else:
-            row.update(project=project or "—", location=location.strip(), inspector=inspector.strip(),
-                       result=result, evidence=evidence.strip(), notes=notes.strip())
-            _notify(f"Inspection record updated · {row['location']}")
 
 
 @st.dialog("Edit design item", width="large")
@@ -2018,5 +2052,5 @@ def render(view: str) -> None:
         _design()
     elif view in ("Procurement", "Project costs"):
         _costs()
-    elif view == "Inspection & delivery":
-        _inspection()
+    elif view in ("Delivery & testing", "Inspection & delivery"):
+        _delivery_testing()

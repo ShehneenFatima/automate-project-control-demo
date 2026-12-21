@@ -152,7 +152,7 @@ with st.sidebar:
             "Design & reviews",
             "BOQ",
             "Procurement",
-            "Inspection & delivery",
+            "Delivery & testing",
         ],
         label_visibility="collapsed",
     )
