@@ -1,4 +1,5 @@
 streamlit>=1.57
+altair
 pandas
 sqlalchemy>=2.0
 psycopg2-binary
