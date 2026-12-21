@@ -1002,6 +1002,7 @@ def _stage_form(project: dict, key: str, title: str, date_label: str, person_lab
     version = _form_version(form)
     k = lambda name: f"{form}_{name}_{version}"
     with st.form(f"{form}_form_{version}"):
+        st.markdown(f"**Edit stage · {title}**")
         cols = st.columns(3)
         with cols[0]:
             status = st.selectbox(
@@ -1075,15 +1076,31 @@ def _site_visit_card(project: dict, visits: list, visit: dict, number: int) -> N
         _notify(f"{project['project']} · site visit {number} saved")
 
 
+def _visits_started(project_id: int) -> None:
+    """Once a site visit is recorded, the Site visits stage is at least In progress."""
+    record = _lifecycle(project_id).get("site_visits")
+    if record and record.get("visits") and record.get("status", "Not started") == "Not started":
+        record["status"] = "In progress"
+        _sync_project_progress(project_id)
+
+
 def _site_visits(project: dict) -> None:
     pid = project["id"]
     visits = _stage(pid, "site_visits").setdefault("visits", [])
+    st.markdown(f"**Visits ({len(visits)})**")
+    if not visits:
+        st.caption("No site visits yet.")
     for index, visit in enumerate(visits, start=1):
         _site_visit_card(project, visits, visit, index)
     form = f"site_visit_{pid}"
+    adding = st.session_state.setdefault("projectflow_adding_visit", set())
+    if pid not in adding:
+        st.button("Add site visit", icon=":material/add:", key=f"{form}_open",
+                  on_click=adding.add, args=(pid,))
+        return
     version = _form_version(form)
     with st.form(f"{form}_{version}"):
-        st.markdown("**Add a site visit**")
+        st.markdown("**New site visit**")
         cols = st.columns(2)
         when = cols[0].date_input("Visit date", value=date.today(), format="DD/MM/YYYY", key=f"{form}_date_{version}")
         by = cols[1].text_input("Visited by", key=f"{form}_by_{version}").strip()
@@ -1091,13 +1108,21 @@ def _site_visits(project: dict) -> None:
         notes = st.text_area("Observations / notes", height=80, key=f"{form}_notes_{version}").strip()
         uploads = st.file_uploader("Attach files from PC (photos, reports)", accept_multiple_files=True,
                                    key=f"{form}_files_{version}")
-        submitted = st.form_submit_button("Add visit")
+        with st.container(horizontal=True):
+            submitted = st.form_submit_button("Add visit", type="primary", icon=":material/save:")
+            cancelled = st.form_submit_button("Cancel", icon=":material/close:")
+    if cancelled:
+        adding.discard(pid)
+        _reset_form(form)
+        st.rerun()
     if submitted:
         if not by or not purpose:
             st.error("Enter who visited and the purpose of the visit.")
             return
         visits.append({"id": uuid.uuid4().hex, "date": when, "by": by, "purpose": purpose, "notes": notes,
                        "attachments": _files_from_upload(uploads)})
+        adding.discard(pid)
+        _visits_started(pid)
         _reset_form(form)
         _notify(f"{project['project']} · site visit added · {purpose}")
 
@@ -1109,6 +1134,7 @@ def _tracker() -> None:
     if project is None:
         return
     pid = project["id"]
+    _visits_started(pid)  # visits saved before this rule existed
 
     statuses = {key: _stage_status(pid, key) for key, *_ in _LIFECYCLE}
     closed = sum(status in _CLOSED for status in statuses.values())
@@ -1135,6 +1161,7 @@ def _tracker() -> None:
             _stage_summary(project, key)
             if key == "site_visits":
                 _site_visits(project)
+                st.divider()
             record = _lifecycle(pid).get(key, {})
             _attachment_list(record.get("attachments", []), f"stage_{pid}_{key}")
             if (pid, key) in editing:
