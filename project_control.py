@@ -476,6 +476,20 @@ def _project_status_table() -> None:
     st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
 
 
+def _delete_purchase(purchase_id: str) -> None:
+    rows = _data()["procurement"]
+    row = next((r for r in rows if str(r.get("id")) == purchase_id), None)
+    if row is None:
+        return
+    rows.remove(row)
+    for file in row.get("attachments", []):
+        if file.get("id"):
+            db.delete_attachment(file["id"])
+    st.session_state.projectflow_notice = f"Purchase request deleted · {row['item']}"
+    _log(f"Purchase request deleted · {row['item']}")
+    _save_changes()
+
+
 def _procurement_table() -> None:
     rows = _data()["procurement"]
     if not rows:
@@ -499,6 +513,8 @@ def _procurement_table() -> None:
         [1.5, 1.9, 1.5, 1.2, 1.1, 1.1, 1.3, 1.1, 1.5, 0.5],
         _edit_purchase,
         "purchase",
+        on_delete=_delete_purchase,
+        describe=lambda r: r["item"] + (f" ({r['po']})" if r.get("po") else ""),
     )
     with_files = [row for row in rows if row.get("attachments")]
     if with_files:
@@ -1957,18 +1973,28 @@ def _index_of(options: list, current, default: int = 0) -> int:
     return options.index(current) if current in options else default
 
 
-def _entry_rows(records: list, columns: list, widths: list, on_edit, key: str) -> None:
-    """Show records as rows, each with an Edit button that opens a dialog."""
-    header = st.columns([*widths, 0.5], vertical_alignment="bottom")
+def _entry_rows(records: list, columns: list, widths: list, on_edit, key: str, on_delete=None,
+                describe=None) -> None:
+    """Show records as rows, each with an Edit button that opens a dialog (and optionally Delete)."""
+    extra = [0.5, 0.5] if on_delete else [0.5]
+    header = st.columns([*widths, *extra], vertical_alignment="bottom")
     for col, (label, _) in zip(header, columns):
         col.markdown(f"**{label}**")
     for index, record in enumerate(records):
-        cols = st.columns([*widths, 0.5], vertical_alignment="center")
+        cols = st.columns([*widths, *extra], vertical_alignment="center")
         for col, (_, value) in zip(cols, columns):
             col.write(value(record) or "—")
-        if cols[-1].button("", icon=":material/edit:", help="Edit this entry", type="tertiary",
+        edit_col = cols[-2] if on_delete else cols[-1]
+        if edit_col.button("", icon=":material/edit:", help="Edit this entry", type="tertiary",
                            key=f"{key}_edit_{index}"):
             on_edit(index)
+        if on_delete:
+            rid = str(record.get("id", index))
+            with cols[-1].popover("", icon=":material/delete:", help="Delete this entry", type="tertiary",
+                                  key=f"{key}_delete_{rid}"):
+                st.write(f"Delete **{describe(record) if describe else 'this entry'}**? This can't be undone.")
+                st.button("Yes, delete", type="primary", icon=":material/delete:", key=f"{key}_confirm_{rid}",
+                          on_click=on_delete, args=(rid,))
 
 
 @st.dialog("Edit purchase request / order", width="large")
