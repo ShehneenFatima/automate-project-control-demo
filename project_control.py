@@ -1429,6 +1429,15 @@ def _site_visits(project: dict) -> None:
         _notify(f"{project['project']} · site visit added · {purpose}")
 
 
+def _open_stages() -> dict:
+    """Which stage sections the user opened or closed, so they stay that way between pages."""
+    return st.session_state.setdefault("projectflow_open_stages", {})
+
+
+def _remember_stage_panel(panel: str) -> None:
+    _open_stages()[panel] = bool(st.session_state.get(panel))
+
+
 def _tracker() -> None:
     st.title("Inquiry tracker")
     st.write("Follow each inquiry from the first contact to delivery. Save each stage as it moves forward.")
@@ -1458,8 +1467,10 @@ def _tracker() -> None:
     editing = _stage_editing()
     for number, (key, title, date_label, person_label, fields) in enumerate(_LIFECYCLE, start=1):
         status = statuses[key]
+        panel = f"stage_panel_{pid}_{key}"
         with st.expander(f"{number}. {title}  —  {status}", icon=_STATUS_ICONS[status],
-                         expanded=title == current):
+                         expanded=_open_stages().get(panel, title == current), key=panel,
+                         on_change=_remember_stage_panel, args=(panel,)):
             _stage_summary(project, key)
             record = _lifecycle(pid).get(key, {})
             if key == "site_visits":  # no stage form here: the visits drive this stage
