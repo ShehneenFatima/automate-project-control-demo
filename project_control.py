@@ -819,7 +819,7 @@ _LIFECYCLE = [
     ("architecture", "System architecture", "Date", "Prepared by", [
         ("summary", "Architecture summary", "textarea"),
     ]),
-    ("boq", "BOQ", "Date", "Prepared by", []),
+    ("boq", "BOQ", "Date", "Prepared by", [("boq_total", "BOQ total (PKR)", "money")]),
     ("drawings", "Drawings", "Date", "Prepared by", []),
     ("cost_sheet", "Cost sheet", "Date", "Prepared by", [
         ("total_cost", "Total cost without GST (PKR)", "money"),
@@ -904,8 +904,38 @@ def _boq_lines(project_id: int) -> list[dict]:
     return [line for line in _data()["boq"] if line["project_id"] == project_id]
 
 
-def _boq_total(project_id: int) -> float:
+def _boq_lines_total(project_id: int) -> float:
     return sum(line["qty"] * line["rate"] for line in _boq_lines(project_id))
+
+
+def _boq_total(project_id: int) -> float:
+    """The BOQ total typed on the tracker's BOQ stage; if none, the sum of the BOQ lines."""
+    entered = float(_lifecycle(project_id).get("boq", {}).get("boq_total") or 0)
+    return entered or _boq_lines_total(project_id)
+
+
+def _signed(amount: float) -> str:
+    return ("+" if amount >= 0 else "-") + _money(amount)
+
+
+def _value_comparison(project_id: int) -> None:
+    """BOQ total, cost and quoted value side by side, with the differences."""
+    boq = _boq_total(project_id)
+    cost = float(_stage(project_id, "cost_sheet").get("total_cost") or 0)
+    cost_gst = float(_stage(project_id, "cost_sheet").get("total_cost_gst") or 0)
+    quoted = float(_stage(project_id, "submission").get("quoted_value") or 0)
+    cols = st.columns(4, border=True)
+    cols[0].metric("BOQ total", _money(boq))
+    cols[1].metric("Total cost (without GST)", _money(cost),
+                   f"{_signed(cost - boq)} vs BOQ" if cost and boq else None, delta_color="off")
+    cols[2].metric("Total cost (with GST)", _money(cost_gst) if cost_gst else "—")
+    profit = f"{_signed(quoted - cost)} profit"
+    if cost:
+        profit += f" · {(quoted - cost) / cost * 100:.1f}% on cost"
+    cols[3].metric("Quoted value", _money(quoted), profit if quoted and cost else None)
+    if quoted and boq:
+        st.caption(f"Quoted value vs BOQ total: **{_signed(quoted - boq)}**"
+                   f" ({(quoted - boq) / boq * 100:+.1f}%)")
 
 
 def _design_items(project_id: int) -> list[dict]:
@@ -917,8 +947,9 @@ def _stage_summary(project: dict, key: str) -> None:
     pid = project["id"]
     if key == "boq":
         lines = _boq_lines(pid)
-        st.caption(f"BOQ lines: **{len(lines)}** · BOQ total: **{_money(_boq_total(pid))}** · "
-                   "add or change lines on the **BOQ** page.")
+        st.caption(f"BOQ lines: **{len(lines)}** · total of lines: **{_money(_boq_lines_total(pid))}** · "
+                   "add or change lines on the **BOQ** page. Type the **BOQ total (PKR)** below to use your own "
+                   "figure (for example from your Excel BOQ); it is compared with the cost and quoted value.")
     elif key == "drawings":
         items = _design_items(pid)
         files = sum(len(item["attachments"]) for item in items)
@@ -1141,12 +1172,11 @@ def _tracker() -> None:
     current = next((title for key, title, *_ in _LIFECYCLE if statuses[key] not in _CLOSED), "Completed")
     cost = _stage(pid, "cost_sheet").get("total_cost", 0.0)
     po = _stage(pid, "po")
-    metrics = st.columns(4)
+    metrics = st.columns(2)
     metrics[0].metric("Current stage", current)
-    metrics[1].metric("BOQ total", _money(_boq_total(pid)))
-    metrics[2].metric("Quoted value", _money(_stage(pid, "submission").get("quoted_value", 0.0)))
-    metrics[3].metric("PO", po.get("po_status", "Awaiting"),
+    metrics[1].metric("PO", po.get("po_status", "Awaiting"),
                       _money(po["po_value"]) if po.get("po_value") else None, delta_color="off")
+    _value_comparison(pid)
     st.progress(closed / len(_LIFECYCLE), text=f"{closed} of {len(_LIFECYCLE)} stages closed")
 
     with st.expander("Summary", icon=":material/table_chart:"):
@@ -1313,7 +1343,9 @@ def _boq() -> None:
 
     metrics = st.columns(3)
     metrics[0].metric("BOQ lines", str(len(lines)))
-    metrics[1].metric("BOQ total", _money(_boq_total(pid)))
+    entered = float(_lifecycle(pid).get("boq", {}).get("boq_total") or 0)
+    metrics[1].metric("BOQ total", _money(_boq_total(pid)),
+                      f"lines add up to {_money(_boq_lines_total(pid))}" if entered else None, delta_color="off")
     metrics[2].metric("BOQ approved by", approver or "Not yet")
     if not approver:
         st.caption("Record who approved the BOQ in the **Inquiry tracker** (stage 3, BOQ → Approved by).")
