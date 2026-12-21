@@ -153,7 +153,6 @@ with st.sidebar:
             "BOQ",
             "Procurement",
             "Inspection & delivery",
-            "Finance",
         ],
         label_visibility="collapsed",
     )

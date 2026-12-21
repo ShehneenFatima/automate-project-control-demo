@@ -476,28 +476,6 @@ def _project_status_table() -> None:
     st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
 
 
-def _finance_table() -> None:
-    rows = _data()["transactions"]
-    if not rows:
-        st.info("No transactions yet. Record one below.")
-        return
-    _entry_rows(
-        rows,
-        [
-            ("Project", lambda r: r.get("project")),
-            ("Transaction", lambda r: r["type"]),
-            ("Payer / payee", lambda r: r["party"]),
-            ("Reference", lambda r: r["reference"]),
-            ("Date / due", lambda r: r["date"]),
-            ("Amount", lambda r: ("+" if r["amount"] > 0 else "−") + _money(r["amount"])),
-            ("Status", lambda r: r["status"]),
-        ],
-        [1.6, 1.5, 1.8, 1.8, 1.2, 1.3, 1.4],
-        _edit_transaction,
-        "transaction",
-    )
-
-
 def _pending_approvals() -> list[dict]:
     names = {row["id"]: row["project"] for row in _data()["projects"]}
     pending = [
@@ -511,25 +489,20 @@ def _pending_approvals() -> list[dict]:
 def _dashboard() -> None:
     st.caption(date.today().strftime("%A, %d %B %Y").upper())
     st.title("Project portfolio")
-    st.write("Management overview of engineering work, procurement, delivery, and cash flow.")
+    st.write("Management overview of engineering work, project costs and delivery.")
 
     projects = _saved_projects()
-    transactions = _data()["transactions"]
     on_track = sum(row["health"] == "On track" for row in projects)
     project_ids = {row["id"] for row in projects}
     total_spent = sum(float(row.get("amount") or 0) for row in _data()["expenses"] if row.get("project_id") in project_ids)
     pending = _pending_approvals()
-    outstanding = sum(
-        row["amount"]
-        for row in transactions
-        if row["type"] == "Customer invoice" and row["status"] not in {"Received", "Paid"}
-    )
+    quoted_total = sum(_quoted_cost(row["id"]) for row in projects)
 
     metrics = st.columns(4)
     metrics[0].metric("Active projects", str(len(projects)), f"{on_track} on track" if projects else None)
     metrics[1].metric("Open approvals", str(len(pending)))
     metrics[2].metric("Spent on projects", _money(total_spent))
-    metrics[3].metric("Customer invoices outstanding", _money(outstanding))
+    metrics[3].metric("Quoted value (without GST)", _money(quoted_total))
 
     st.subheader("Project portfolio")
     if projects:
@@ -556,12 +529,10 @@ def _dashboard() -> None:
             st.success("Nothing needs attention right now.")
     with right:
         st.subheader("Key figures")
-        customer_receipts = sum(
-            row["amount"] for row in transactions if row["type"] == "Customer receipt" and row["status"] == "Received"
-        )
-        quoted_total = sum(_quoted_cost(row["id"]) for row in projects)
-        st.metric("Customer receipts", _money(customer_receipts))
-        st.metric("Quoted value of projects (without GST)", _money(quoted_total))
+        boq_total = sum(_boq_total(row["id"]) for row in projects)
+        profit = sum(_quoted_cost(row["id"]) - _actual_cost(row["id"]) for row in projects if _quoted_cost(row["id"]))
+        st.metric("BOQ cost of projects", _money(boq_total))
+        st.metric("Profit so far (quoted − spent)", _signed(profit) if quoted_total else "—")
         if projects:
             average = sum(row["progress"] for row in projects) / len(projects)
             st.progress(average / 100, text=f"Average project progress · {average:.0f}%")
@@ -1774,132 +1745,9 @@ def _inspection() -> None:
         st.info("No inspection records yet.")
 
 
-def _finance() -> None:
-    st.title("Finance")
-    st.write("Separate customer receipts from supplier payments and invoices.")
-    rows = _data()["transactions"]
-    received = sum(row["amount"] for row in rows if row["type"] == "Customer receipt" and row["status"] == "Received")
-    supplier_pending = sum(
-        abs(row["amount"])
-        for row in rows
-        if row["type"] == "Supplier invoice" and row["status"] not in {"Paid", "Rejected"}
-    )
-    invoiced = sum(
-        row["amount"]
-        for row in rows
-        if row["type"] == "Customer invoice" and row["status"] not in {"Received", "Paid"}
-    )
-    metrics = st.columns(3)
-    metrics[0].metric("Customer receipts", _money(received))
-    metrics[1].metric("Supplier payments pending", _money(supplier_pending))
-    metrics[2].metric("Customer invoices due", _money(invoiced))
-    _finance_table()
-
-    with st.form("transaction_form", clear_on_submit=True):
-        st.subheader("Record a transaction")
-        project = _project_picker("Project", "finance_project")
-        kind = st.selectbox("Transaction type", ["Customer receipt", "Customer invoice", "Supplier invoice", "Supplier payment"])
-        party = st.text_input("Customer / supplier")
-        reference = st.text_input("Invoice or payment reference")
-        amount = st.number_input("Amount (PKR)", min_value=0.0, step=1000.0)
-        status = st.selectbox("Status", ["Pending", "Submitted", "Received", "Approved", "Paid", "Awaiting goods receipt"])
-        when = st.date_input("Date / due date", value=None, format="DD/MM/YYYY")
-        submitted = st.form_submit_button("Record transaction", type="primary")
-    if submitted:
-        if not party.strip() or not reference.strip() or amount <= 0:
-            st.error("Enter the party, reference, and a positive amount.")
-        else:
-            is_outgoing = kind in {"Supplier invoice", "Supplier payment"}
-            rows.append(
-                {
-                    "project": project,
-                    "type": kind,
-                    "party": party.strip(),
-                    "reference": reference.strip(),
-                    "date": when.strftime("%d %b %Y") if when else "To be confirmed",
-                    "amount": -amount if is_outgoing else amount,
-                    "status": status,
-                }
-            )
-            _notify(f"{kind} recorded · {party.strip()} · {_money(amount)}")
-
-    st.caption("Tracking only—no bank, payment processor, or accounting system is connected.")
-
-
 # ---------------------------------------------------------------------------
 # Entry lists with an Edit button on each row
 # ---------------------------------------------------------------------------
-
-
-_TRANSACTION_TYPES = ["Customer receipt", "Customer invoice", "Supplier invoice", "Supplier payment"]
-_TRANSACTION_STATUS = ["Pending", "Submitted", "Received", "Approved", "Paid", "Awaiting goods receipt"]
-_INSPECTION_RESULTS = ["Pass", "Finding requires review", "Not accessible"]
-
-
-def _parse_date(text: str | date | None) -> date | None:
-    if isinstance(text, date):
-        return text
-    try:
-        return datetime.strptime(str(text), "%d %b %Y").date()
-    except ValueError:
-        return None
-
-
-def _date_text(value: date | None) -> str:
-    return value.strftime("%d %b %Y") if value else "To be confirmed"
-
-
-def _index_of(options: list, current, default: int = 0) -> int:
-    return options.index(current) if current in options else default
-
-
-def _entry_rows(records: list, columns: list, widths: list, on_edit, key: str, on_delete=None,
-                describe=None) -> None:
-    """Show records as rows, each with an Edit button that opens a dialog (and optionally Delete)."""
-    extra = [0.5, 0.5] if on_delete else [0.5]
-    header = st.columns([*widths, *extra], vertical_alignment="bottom")
-    for col, (label, _) in zip(header, columns):
-        col.markdown(f"**{label}**")
-    for index, record in enumerate(records):
-        cols = st.columns([*widths, *extra], vertical_alignment="center")
-        for col, (_, value) in zip(cols, columns):
-            col.write(value(record) or "—")
-        edit_col = cols[-2] if on_delete else cols[-1]
-        if edit_col.button("", icon=":material/edit:", help="Edit this entry", type="tertiary",
-                           key=f"{key}_edit_{index}"):
-            on_edit(index)
-        if on_delete:
-            rid = str(record.get("id", index))
-            with cols[-1].popover("", icon=":material/delete:", help="Delete this entry", type="tertiary",
-                                  key=f"{key}_delete_{rid}"):
-                st.write(f"Delete **{describe(record) if describe else 'this entry'}**? This can't be undone.")
-                st.button("Yes, delete", type="primary", icon=":material/delete:", key=f"{key}_confirm_{rid}",
-                          on_click=on_delete, args=(rid,))
-
-
-@st.dialog("Edit transaction", width="large")
-def _edit_transaction(index: int) -> None:
-    row = _data()["transactions"][index]
-    with st.form("edit_transaction"):
-        project = _project_picker("Project", "edit_transaction_project", row.get("project", ""))
-        cols = st.columns(2)
-        kind = cols[0].selectbox("Transaction type", _TRANSACTION_TYPES, index=_index_of(_TRANSACTION_TYPES, row["type"]))
-        party = cols[1].text_input("Customer / supplier", value=row["party"])
-        cols = st.columns(2)
-        reference = cols[0].text_input("Invoice or payment reference", value=row["reference"])
-        amount = cols[1].number_input("Amount (PKR)", min_value=0.0, step=1000.0, value=float(abs(row["amount"])))
-        cols = st.columns(2)
-        status = cols[0].selectbox("Status", _TRANSACTION_STATUS, index=_index_of(_TRANSACTION_STATUS, row["status"]))
-        when = cols[1].date_input("Date / due date", value=_parse_date(row["date"]), format="DD/MM/YYYY")
-        saved = st.form_submit_button("Save changes", type="primary")
-    if saved:
-        if not party.strip() or not reference.strip() or amount <= 0:
-            st.error("Enter the party, reference, and a positive amount.")
-        else:
-            outgoing = kind in {"Supplier invoice", "Supplier payment"}
-            row.update(project=project, type=kind, party=party.strip(), reference=reference.strip(),
-                       amount=-amount if outgoing else amount, status=status, date=_date_text(when))
-            _notify(f"Transaction updated · {row['party']} · {_money(amount)}")
 
 
 @st.dialog("Edit inspection record", width="large")
@@ -2098,5 +1946,3 @@ def render(view: str) -> None:
         _costs()
     elif view == "Inspection & delivery":
         _inspection()
-    elif view == "Finance":
-        _finance()
