@@ -3,13 +3,10 @@ import hmac
 import time
 from pathlib import Path
 
-import pandas as pd
 import streamlit as st
 from streamlit.errors import StreamlitSecretNotFoundError
 
-from layout import render_layout
 import project_control
-from search import BOT_NAME, load_materials, search
 
 st.set_page_config(page_title="Automate ProjectFlow", page_icon=":material/account_tree:", layout="wide")
 
@@ -140,67 +137,6 @@ if st.session_state.pop("new_login", False):
     set_cookie(make_token(st.session_state.user), SESSION_DAYS * 86400)
 
 
-# ---------- Data ----------
-@st.cache_data(ttl=600)
-def get_data() -> pd.DataFrame:
-    return load_materials()
-
-
-if "messages" not in st.session_state:
-    st.session_state.messages = []
-
-
-# ---------- Answers ----------
-def item_text(row: pd.Series) -> str:
-    return (
-        f"**{row['material']}**  \n"
-        f"SAP Code: {row['sap_code']}  \n"
-        f"Rack: {row['rack']} | Side: {row['side']} | Bin: {row['bin']}  \n"
-        f"Physical Qty: {row['phy_qty']} | SAP Qty: {row['sap_qty']} | "
-        f"Min: {row['min_qty']} | Max: {row['max_qty']}"
-    )
-
-
-def render_answer(msg: dict, materials: pd.DataFrame):
-    kind = msg["kind"]
-    if kind in ("chat", "welcome"):
-        st.markdown(msg["label"])
-        return
-    if kind == "none":
-        st.markdown(f"Sorry, I couldn't find any item matching **{msg['label']}**.")
-        return
-
-    items = materials[materials["sap_code"].isin(msg["sap_codes"])]
-    if items.empty:
-        st.markdown("No item found.")
-        return
-
-    if len(items) == 1:
-        st.markdown(item_text(items.iloc[0]))
-    else:
-        st.markdown(f"Found {len(items)} items:")
-        st.dataframe(
-            items[["material", "sap_code", "rack", "side", "bin", "phy_qty", "sap_qty", "min_qty", "max_qty"]],
-            hide_index=True,
-            column_config={
-                "material": "Material", "sap_code": "SAP Code", "rack": "Rack", "side": "Side",
-                "bin": "Bin", "phy_qty": "Physical Qty", "sap_qty": "SAP Qty", "min_qty": "Min", "max_qty": "Max",
-            },
-        )
-
-    st.image(render_layout(items[["rack", "side", "bin"]].to_dict("records")), width="stretch")
-
-
-def answer(prompt: str, materials: pd.DataFrame) -> dict:
-    result = search(prompt, materials)
-    return {
-        "role": "assistant",
-        "kind": result.kind,
-        "label": result.label,
-        "sap_codes": list(result.items["sap_code"]) if not result.items.empty else [],
-    }
-
-
 # ---------- Workspace navigation ----------
 project_control.sync()  # save this session's changes and load the latest entries from the database
 st.logo(str(LOGO), size="large")
@@ -219,42 +155,11 @@ with st.sidebar:
             "Inspection & delivery",
             "Project costs",
             "Finance",
-            "Store Assistant",
         ],
         label_visibility="collapsed",
     )
     st.divider()
-    if page == "Store Assistant" and st.button("Clear chat"):
-        st.session_state.messages = []
-        st.rerun()
     project_control.backup_controls()
     st.button("Logout", on_click=logout)
 
-if page == "Store Assistant":
-    try:
-        materials = get_data()
-    except FileNotFoundError:
-        st.error("Store inventory data is not available in this deployment. Ask an administrator to add the approved materials CSV.")
-        st.stop()
-
-    st.title(BOT_NAME)
-    st.caption("Engineering Store Assistant")
-    with st.chat_message("assistant"):
-        render_answer(
-            {"kind": "welcome", "label": f"Hello, I'm {BOT_NAME}. How can I help you today?"},
-            materials,
-        )
-
-    for msg in st.session_state.messages:
-        with st.chat_message(msg["role"]):
-            if msg["role"] == "user":
-                st.markdown(msg["content"])
-            else:
-                render_answer(msg, materials)
-
-    if prompt := st.chat_input(f"Message {BOT_NAME}..."):
-        st.session_state.messages.append({"role": "user", "content": prompt})
-        st.session_state.messages.append(answer(prompt, materials))
-        st.rerun()
-else:
-    project_control.render(page)
+project_control.render(page)
