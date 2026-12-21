@@ -734,11 +734,7 @@ def _project_detail(row: pd.Series) -> None:
                 mark = "✓" if settled else ("●" if status == "In progress" else "○")
                 badges.append(f":{color}-badge[{mark} {number}. {_STAGE_TITLES[key]}]")
             st.markdown(f"**{phase_title}**  \n" + " ".join(badges))
-        cols = st.columns(4)
-        cols[0].metric("BOQ cost", _money(row["BOQ cost"]))
-        cols[1].metric("Quoted (without GST)", _money(row["Quoted (without GST)"]))
-        cols[2].metric("Spent", _money(row["Spent"]))
-        cols[3].metric("Profit", _signed(row["Profit"]) if pd.notna(row["Profit"]) else "—")
+        _cost_heads(pid)
         latest = sorted(_deliveries(pid), key=lambda r: r.get("date") or date.min)
         if latest:
             last = latest[-1]
@@ -808,11 +804,10 @@ def _dashboard() -> None:
     elif picked and picked in set(frame["Project"]):
         detail = frame[frame["Project"] == picked].iloc[0]
     else:
-        detail = None
-    if detail is not None:
-        _project_detail(detail)
-    else:
-        st.caption("Select a project in the table or the chart to see its stages, costs and delivery.")
+        detail = table.iloc[0] if len(table) else frame.iloc[0]
+    st.caption("Showing **" + str(detail["Project"]) + "** · select another project in the table or the chart "
+               "to see its stages, costs and delivery.")
+    _project_detail(detail)
 
     left, right = st.columns(2, border=True)
     with left:
@@ -1312,25 +1307,18 @@ def _edit_expense(expense_id: str) -> None:
 
 def _costs() -> None:
     st.title("Procurement")
-    st.write("Project costs: the **BOQ cost**, the **quoted price** (without GST) "
-             "and the **actual cost spent** on the project, with every expense and its receipts.")
+    st.write("What is spent on each project, with every expense and its receipts.")
     project = _select_project("costs_project")
     if project is None:
         return
     pid = project["id"]
-    _cost_heads(pid)
-    margin = float(_stage(pid, "margin").get("margin_pct") or 0)
-    budget = float(_stage(pid, "budget").get("budget_amount") or 0)
-    notes = ["BOQ cost comes from the **BOQ** stage (or the BOQ lines)",
-             "quoted cost from **Proposal submission → Quoted value**"]
-    if margin:
-        notes.append(f"profit margin set at **{margin:g}%**")
-    if budget:
-        notes.append(f"approved budget **{_money(budget)}** · spent so far **{_actual_cost(pid) / budget * 100:.0f}%**")
-    st.caption(" · ".join(notes) + ".")
-
-    st.subheader("Actual cost spent")
     rows = _expenses(pid)
+    st.subheader("Actual cost spent")
+    budget = float(_stage(pid, "budget").get("budget_amount") or 0)
+    total = f"Total spent: **{_money(_actual_cost(pid))}** across **{len(rows)}** entries"
+    if budget:
+        total += f" · **{_actual_cost(pid) / budget * 100:.0f}%** of the approved budget {_money(budget)}"
+    st.markdown(total + "  \n:gray[BOQ cost, quoted price and profit are compared on the **Dashboard**.]")
     if not rows:
         st.info("No expenses recorded for this project yet. Add what is spent below.")
     else:
@@ -1743,9 +1731,6 @@ def _tracker() -> None:
     metrics = st.columns(2)
     metrics[0].metric("Current stage", current)
     metrics[1].metric("PO", po_status, _money(po["po_value"]) if po.get("po_value") else None, delta_color="off")
-    _cost_heads(pid)
-    st.caption("Add what is spent on the **Procurement** page.")
-
     with st.expander("Summary", icon=":material/table_chart:"):
         _tracker_summary_table(pid, statuses)
 
