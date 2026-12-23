@@ -732,7 +732,10 @@ def _lead_list(title: str, ids: list) -> None:
         st.caption("No inquiries here right now.")
         return
     columns = ["Reference", "Project", "Customer", "Lead by", "Engineer", "Received", "Status", "Stage", "Proposal due"]
-    shown = frame[frame["id"].isin(ids)].set_index("id")[columns]
+    rows = frame[frame["id"].isin(ids)]
+    if (rows["Status"] == "Lost").any():  # lost inquiries: show why, instead of the stage
+        columns = [*columns[:6], "Submitted on", "Lost reason"]
+    shown = rows.assign(**{"Lost reason": rows["Lost reason"].fillna(_NOT_RECORDED)}).set_index("id")[columns]
     engineers = [*_merged_options(_ENGINEERS, set(shown["Engineer"]) - {_NOT_ASSIGNED}), _NOT_ASSIGNED]
     edited = st.data_editor(
         shown, hide_index=True, width="stretch", key=f"lead_list_{title}",
@@ -771,24 +774,25 @@ def _lead_tiles(frame: pd.DataFrame) -> None:
     quoted = frame[frame["Status"] != "Preparing quote"]
     win_rate = f"Win rate {len(won) / len(quoted) * 100:.0f}% of quoted" if len(quoted) else "No quotes yet"
     tiles = [
-        ("Open inquiries", "Still being quoted", ":material/inbox:", "blue", preparing),
-        ("New this month", f"Received in {today.strftime('%B')}", ":material/mark_email_unread:", "violet",
+        ("Open", "Inquiries still being quoted", ":material/inbox:", "blue", preparing),
+        ("This month", f"Inquiries received in {today.strftime('%B')}", ":material/mark_email_unread:", "violet",
          frame[received]),
         ("Due in 7 days", "Proposals to submit", ":material/schedule:", "orange", preparing[(days >= 0) & (days <= 7)]),
         ("Overdue", "Proposals past due", ":material/error:", "red", preparing[days < 0]),
         ("Awaiting PO", "Quoted to customer", ":material/hourglass_top:", "gray",
          frame[frame["Status"] == "Quoted · awaiting PO"]),
         ("POs won", win_rate, ":material/workspace_premium:", "green", won),
+        ("Lost", "POs not awarded", ":material/cancel:", "gray", frame[frame["Status"] == "Lost"]),
     ]
     cols = st.columns(len(tiles), border=True, gap="small")
     for col, (label, note, icon, color, rows) in zip(cols, tiles):
         with col:
-            st.markdown(f":{color}-background[:{color}[{icon}]] **{label}**")
-            with st.container(horizontal=True, vertical_alignment="center", horizontal_alignment="distribute"):
-                st.markdown(f"### {len(rows)}", width="content")
+            with st.container(horizontal=True, vertical_alignment="center", gap="xsmall"):
+                st.markdown(f"**{label}**", width="stretch")
                 if st.button("", icon=":material/arrow_forward:", type="tertiary", help=f"View all · {note}",
-                             key=f"dash_tile_{label}"):
+                             key=f"dash_tile_{label}", width="content"):
                     _lead_list(f"{label} · {note}", list(rows["id"]))
+            st.markdown(f"### :{color}-background[:{color}[{icon}]]&nbsp;&nbsp;{len(rows)}")
 
 
 def _status_donut(frame: pd.DataFrame):
