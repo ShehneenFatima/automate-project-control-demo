@@ -631,19 +631,22 @@ def _leads_frame(projects: list[dict]) -> pd.DataFrame:
 
 
 def _dashboard_filters(frame: pd.DataFrame) -> pd.DataFrame:
-    with st.container(horizontal=True, vertical_alignment="bottom", gap="medium"):
+    active = sum(bool(st.session_state.get(k)) for k in
+                 ("dash_customer", "dash_nature", "dash_lead_by", "dash_engineer", "dash_health"))
+    with st.popover(f"Filters ({active})" if active else "Filters", icon=":material/filter_list:",
+                    type="primary" if active else "secondary"):
         # The same lists as the Projects page: every known client / nature, plus any typed in by users.
         customer_options = _merged_options(sorted(_PAKISTAN_CLIENTS), set(frame["Customer"]))
         nature_options = _merged_options(_INQUIRY_NATURE, set(frame["Nature"]) - {"—"})
         sender_options = _merged_options(_LEAD_SOURCES, set(frame["Lead by"]) - {"—"})
         engineer_options = [*_merged_options(_ENGINEERS, set(frame["Engineer"]) - {_NOT_ASSIGNED}), _NOT_ASSIGNED]
         customers = st.multiselect("Customer", customer_options, placeholder="All customers",
-                                   key="dash_customer", width=260)
+                                   key="dash_customer")
         natures = st.multiselect("Nature of inquiry", nature_options, placeholder="All types",
-                                 key="dash_nature", width=260)
-        senders = st.multiselect("Lead by", sender_options, placeholder="Everyone", key="dash_lead_by", width=220)
+                                 key="dash_nature")
+        senders = st.multiselect("Lead by", sender_options, placeholder="Everyone", key="dash_lead_by")
         engineers = st.multiselect("Assigned engineer", engineer_options, placeholder="All engineers",
-                                   key="dash_engineer", width=220)
+                                   key="dash_engineer")
         health = st.pills("Health", _HEALTH_OPTIONS, selection_mode="multi", key="dash_health",
                           format_func=lambda h: _HEALTH_LABEL.get(h, h))
     if customers:
@@ -710,52 +713,49 @@ def _lead_tiles(frame: pd.DataFrame) -> None:
          frame[frame["Status"] == "Quoted · awaiting PO"]),
         ("POs won", win_rate, ":material/workspace_premium:", "green", won),
     ]
-    cols = st.columns(len(tiles), border=True)
+    cols = st.columns(len(tiles), border=True, gap="small")
     for col, (label, note, icon, color, rows) in zip(cols, tiles):
         with col:
-            with st.container(horizontal=True, vertical_alignment="center", gap="small"):
-                st.markdown(f"### :{color}-background[:{color}[{icon}]]", width="content")
-                with st.container(gap=None):
-                    st.markdown(f"**{label}**")
-                    st.markdown(f"## {len(rows)}")
-            st.caption(note)
-            if st.button("View all", icon=":material/arrow_forward:", icon_position="right", type="tertiary",
-                         key=f"dash_tile_{label}"):
-                _lead_list(f"{label} · {note}", list(rows["id"]))
+            st.markdown(f":{color}-background[:{color}[{icon}]] **{label}**")
+            with st.container(horizontal=True, vertical_alignment="center", horizontal_alignment="distribute"):
+                st.markdown(f"### {len(rows)}", width="content")
+                if st.button("", icon=":material/arrow_forward:", type="tertiary", help=f"View all · {note}",
+                             key=f"dash_tile_{label}"):
+                    _lead_list(f"{label} · {note}", list(rows["id"]))
 
 
 def _status_donut(frame: pd.DataFrame):
     counts = frame["Status"].value_counts()
     total = int(counts.sum())
     data = pd.DataFrame({"Status": list(_LEAD_STATUS), "Inquiries": [int(counts.get(s, 0)) for s in _LEAD_STATUS]})
-    short = {"Preparing quote": "Preparing quote", "Quoted · awaiting PO": "Awaiting PO", "Won (PO received)": "Won",
+    short = {"Preparing quote": "Preparing", "Quoted · awaiting PO": "Awaiting", "Won (PO received)": "Won",
              "Lost": "Lost"}
-    data["Label"] = [f"{short[s]}  {n} ({n / total * 100:.0f}%)" for s, n in zip(data["Status"], data["Inquiries"])]
+    data["Label"] = [f"{short[s]} {n} · {n / total * 100:.0f}%" for s, n in zip(data["Status"], data["Inquiries"])]
     pick = alt.selection_point(fields=["Status"], name="status")
-    arc = alt.Chart(data).mark_arc(innerRadius=52, outerRadius=85, stroke="white", strokeWidth=2).encode(
+    arc = alt.Chart(data).mark_arc(innerRadius=44, outerRadius=70, stroke="white", strokeWidth=2).encode(
         theta=alt.Theta("Inquiries:Q", stack=True),
         color=alt.Color("Label:N", sort=list(data["Label"]),
                         scale=alt.Scale(domain=list(data["Label"]), range=list(_LEAD_STATUS.values())),
-                        legend=alt.Legend(orient="right", labelLimit=160, rowPadding=8)),
+                        legend=alt.Legend(orient="bottom", columns=2, labelLimit=130, columnPadding=8, labelFontSize=11)),
         opacity=alt.condition(pick, alt.value(1), alt.value(0.35)),
         order=alt.Order("order:Q"),
         tooltip=[alt.Tooltip("Status:N"), alt.Tooltip("Inquiries:Q")],
     ).transform_calculate(order=f"indexof({list(_LEAD_STATUS)}, datum.Status)").add_params(pick)
-    caption = alt.Chart(pd.DataFrame({"t": ["Total"]})).mark_text(dy=-14, fontSize=13, color=_INK_2).encode(text="t:N")
-    number = alt.Chart(pd.DataFrame({"t": [str(total)]})).mark_text(dy=12, fontSize=28, fontWeight="bold",
+    caption = alt.Chart(pd.DataFrame({"t": ["Total"]})).mark_text(dy=-12, fontSize=12, color=_INK_2).encode(text="t:N")
+    number = alt.Chart(pd.DataFrame({"t": [str(total)]})).mark_text(dy=10, fontSize=24, fontWeight="bold",
                                                                     color="#31333f").encode(text="t:N")
-    return _style((arc + caption + number).properties(height=230))
+    return _style((arc + caption + number).properties(height=225))
 
 
 def _nature_chart(frame: pd.DataFrame):
     data = frame["Nature"].value_counts().rename_axis("Nature").reset_index(name="Inquiries")
-    bars = alt.Chart(data).mark_bar(cornerRadiusEnd=4, height=14, color=_BAR).encode(
-        y=alt.Y("Nature:N", sort="-x", title=None, axis=alt.Axis(labelLimit=190)),
+    bars = alt.Chart(data).mark_bar(cornerRadiusEnd=4, height=11, color=_BAR).encode(
+        y=alt.Y("Nature:N", sort="-x", title=None, axis=alt.Axis(labelLimit=150, labelFontSize=11, labelOverlap=False)),
         x=alt.X("Inquiries:Q", title=None, axis=alt.Axis(tickMinStep=1, format="d")),
         tooltip=[alt.Tooltip("Nature:N"), alt.Tooltip("Inquiries:Q")],
     )
     labels = bars.mark_text(align="left", dx=6, color=_INK_2, fontSize=12).encode(text="Inquiries:Q")
-    return _style((bars + labels).properties(height=max(200, 30 * len(data))))
+    return _style((bars + labels).properties(height=alt.Step(17)))
 
 
 def _monthly_chart(frame: pd.DataFrame):
@@ -770,7 +770,7 @@ def _monthly_chart(frame: pd.DataFrame):
         tooltip=[alt.Tooltip("yearmonth(Month):T", title="Month", format="%B %Y"), alt.Tooltip("Inquiries:Q")],
     )
     labels = bars.mark_text(dy=-8, color=_INK_2, fontSize=12).encode(text="Inquiries:Q")
-    return _style((bars + labels).properties(height=230))
+    return _style((bars + labels).properties(height=190))
 
 
 def _people_chart(frame: pd.DataFrame, field: str, base: list):
@@ -783,17 +783,17 @@ def _people_chart(frame: pd.DataFrame, field: str, base: list):
                          for person in people for status in _LEAD_STATUS])
     data["order"] = data["Status"].map(list(_LEAD_STATUS).index)
     totals = data.groupby("Person", as_index=False)["Inquiries"].sum()
-    bars = alt.Chart(data).mark_bar(height=18, stroke="white", strokeWidth=2).encode(
+    bars = alt.Chart(data).mark_bar(height=16, stroke="white", strokeWidth=2).encode(
         y=alt.Y("Person:N", sort=people, title=None, axis=alt.Axis(labelLimit=160)),
         x=alt.X("sum(Inquiries):Q", title=None, axis=alt.Axis(tickMinStep=1, format="d")),
         color=alt.Color("Status:N", scale=alt.Scale(domain=list(_LEAD_STATUS), range=list(_LEAD_STATUS.values())),
-                        legend=alt.Legend(orient="top", labelLimit=200)),
+                        legend=None),
         order=alt.Order("order:Q"),
         tooltip=[alt.Tooltip("Person:N", title=field), alt.Tooltip("Status:N"), alt.Tooltip("Inquiries:Q")],
     )
     labels = alt.Chart(totals).mark_text(align="left", dx=6, color=_INK_2, fontSize=12).encode(
         y=alt.Y("Person:N", sort=people), x="Inquiries:Q", text="Inquiries:Q")
-    return _style((bars + labels).properties(height=alt.Step(34)))
+    return _style((bars + labels).properties(height=alt.Step(28)))
 
 
 def _selected(event, name: str, field: str) -> str | None:
@@ -875,10 +875,15 @@ def _demo_leads() -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
+_CARD = 290    # chart cards
+_TABLE_CARD = 270
+
+
 def _dashboard() -> None:
-    st.caption(date.today().strftime("%A, %d %B %Y").upper())
-    with st.container(horizontal=True, vertical_alignment="center"):
-        st.title("Leads dashboard")
+    with st.container(horizontal=True, vertical_alignment="center", gap="medium"):
+        st.markdown("## Leads dashboard", width="content")
+        st.caption(date.today().strftime("%A, %d %B %Y"), width="stretch")
+        filters_slot = st.container(width="content")
         demo = st.toggle("Demo data", value=True, key="dash_demo", width="content",
                          help="Adds sample inquiries so the charts can be presented. They exist only on this "
                               "page: they are never saved and never appear on Projects or the Project Tracker.")
@@ -889,47 +894,38 @@ def _dashboard() -> None:
     if not frames:
         st.info("No inquiries yet. Add one on the **Projects** page, or turn on **Demo data**.")
         return
-    frame = _dashboard_filters(pd.concat(frames, ignore_index=True))
+    with filters_slot:
+        frame = _dashboard_filters(pd.concat(frames, ignore_index=True))
     if frame.empty:
         st.warning("No inquiries match these filters.")
         return
     st.session_state.projectflow_lead_frame = frame
     _lead_tiles(frame)
 
-    left, middle, right = st.columns(3, border=True)
-    with left:
-        st.markdown("**Lead status**")
-        st.caption("Click a status to list its inquiries below.")
+    cards = st.columns(4, gap="small")
+    with cards[0].container(border=True, height=_CARD):
+        st.markdown("**Lead status**", help="Click a status to list its inquiries under Recent inquiries.")
         status_event = st.altair_chart(_status_donut(frame), width="stretch", on_select="rerun", key="dash_status")
-    with middle:
-        st.markdown("**Inquiries by nature**")
-        st.altair_chart(_nature_chart(frame), width="stretch")
-    with right:
-        st.markdown("**New inquiries** :gray[(last 6 months)]")
-        st.altair_chart(_monthly_chart(frame), width="stretch")
-        if frame["Received"].map(lambda d: not d or pd.isna(d)).any():
-            st.caption("Inquiries without a received date are not counted here.")
-
-    left, right = st.columns(2, border=True)
-    with left:
-        st.markdown("**Leads by sender**")
+    with cards[1].container(border=True, height=_CARD):
+        by_nature, by_month = st.tabs(["By nature", "New per month"])
+        with by_nature:
+            st.altair_chart(_nature_chart(frame), width="stretch")
+        with by_month:
+            st.altair_chart(_monthly_chart(frame), width="stretch")
+    with cards[2].container(border=True, height=_CARD):
+        st.markdown("**Leads by sender**", help="Bar colours follow Lead status.")
         st.altair_chart(_people_chart(frame, "Lead by", _LEAD_SOURCES), width="stretch")
-    with right:
-        st.markdown("**Engineer workload**")
+    with cards[3].container(border=True, height=_CARD):
+        st.markdown("**Engineer workload**", help="Bar colours follow Lead status.")
         st.altair_chart(_people_chart(frame, "Engineer", _ENGINEERS), width="stretch")
         unassigned = int(((frame["Engineer"] == _NOT_ASSIGNED) & (frame["Status"] == "Preparing quote")).sum())
         if unassigned:
             st.caption(f":orange[:material/person_alert:] {unassigned} open inquir{'y' if unassigned == 1 else 'ies'} "
-                       "not assigned yet. Assign an engineer on the **Projects** page.")
+                       "not assigned — assign on **Projects**.")
 
-    left, middle, right = st.columns(3, border=True)
-    with left:
-        status = _selected(status_event, "status", "Status")
-        st.markdown("**" + (status if status else "Recent inquiries") + "**")
-        recent = _by_received(frame[frame["Status"] == status] if status else frame)
-        st.dataframe(recent[["Project", "Customer", "Received"]].head(8), hide_index=True,
-                     width="stretch", column_config=_LEAD_COLUMNS)
-    with middle:
+    table_height = _TABLE_CARD - 75
+    cards = st.columns(3, gap="small")
+    with cards[0].container(border=True, height=_TABLE_CARD):
         st.markdown("**Proposals due**")
         due = frame[frame["Status"] == "Preparing quote"].dropna(subset=["Days to due"]).sort_values("Days to due")
         if due.empty:
@@ -937,9 +933,9 @@ def _dashboard() -> None:
                        "**Project Tracker**.")
         else:
             due = due.assign(Priority=due["Days to due"].map(_priority))
-            st.dataframe(due[["Project", "Proposal due", "Priority"]].head(8),
+            st.dataframe(due[["Project", "Proposal due", "Priority"]], height=table_height,
                          hide_index=True, width="stretch", column_config=_LEAD_COLUMNS)
-    with right:
+    with cards[1].container(border=True, height=_TABLE_CARD):
         st.markdown("**Awaiting PO**")
         waiting = frame[frame["Status"] == "Quoted · awaiting PO"]
         if waiting.empty:
@@ -949,22 +945,27 @@ def _dashboard() -> None:
             waiting = waiting.assign(**{"Days waiting": waiting["Submitted on"].map(
                 lambda d: (today - d).days if d and not pd.isna(d) else None)})
             st.dataframe(waiting[["Project", "Submitted on", "Days waiting"]].sort_values(
-                "Days waiting", ascending=False).head(8), hide_index=True, width="stretch",
+                "Days waiting", ascending=False), height=table_height, hide_index=True, width="stretch",
                 column_config=_LEAD_COLUMNS)
-
-    left, right = st.columns([3, 2], border=True)
-    with left:
-        st.markdown("**Customer overview**")
-        st.dataframe(_customer_overview(frame), hide_index=True, width="stretch", column_config={
-            "Win rate": st.column_config.ProgressColumn("Win rate", min_value=0, max_value=100, format="%d%%")})
-    with right:
-        st.markdown("**Recent activity**")
-        # Lead and project events only: money entries (expenses, budgets) stay on Procurement.
-        activity = [a for a in _data().get("activity", []) if "PKR" not in a["event"]]
-        for entry in reversed(activity[-8:]):
-            st.markdown(f"- {entry['event']} :gray[· {entry['date'].strftime('%d %b %Y')}]")
-        if not activity:
-            st.caption("Activity appears here as inquiries and records are added.")
+    with cards[2].container(border=True, height=_TABLE_CARD):
+        status = _selected(status_event, "status", "Status")
+        recent_tab, customers_tab, activity_tab = st.tabs(
+            [status or "Recent inquiries", "Customers", "Activity"])
+        with recent_tab:
+            recent = _by_received(frame[frame["Status"] == status] if status else frame)
+            st.dataframe(recent[["Project", "Customer", "Received"]], height=table_height - 10, hide_index=True,
+                         width="stretch", column_config=_LEAD_COLUMNS)
+        with customers_tab:
+            st.dataframe(_customer_overview(frame), height=table_height - 10, hide_index=True, width="stretch",
+                         column_config={"Win rate": st.column_config.ProgressColumn(
+                             "Win rate", min_value=0, max_value=100, format="%d%%")})
+        with activity_tab:
+            # Lead and project events only: money entries (expenses, budgets) stay on Procurement.
+            activity = [a for a in _data().get("activity", []) if "PKR" not in a["event"]]
+            for entry in reversed(activity[-8:]):
+                st.markdown(f"- {entry['event']} :gray[· {entry['date'].strftime('%d %b %Y')}]")
+            if not activity:
+                st.caption("Activity appears here as inquiries and records are added.")
 
 
 def _projects() -> None:
@@ -2537,8 +2538,6 @@ def backup_controls() -> None:
 def render(view: str) -> None:
     """Render the selected ProjectFlow page."""
     _data()
-    st.caption("AUTOMATE INTERNATIONAL  ·  PROJECTFLOW")
-    st.divider()
     db_error = st.session_state.pop("projectflow_db_error", None)
     if db_error:
         st.error("Could not reach the database, so changes are not being saved right now. "

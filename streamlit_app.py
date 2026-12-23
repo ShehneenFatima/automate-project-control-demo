@@ -24,6 +24,8 @@ input, textarea {caret-color: auto !important;}
 div[data-testid="stTextInputRootElement"] {align-items: center; cursor: text;}
 div[data-testid="stTextInputRootElement"] input {height: 100%; box-sizing: border-box;}
 div[data-testid="stChatInput"] {cursor: text;}
+/* Less empty space above the page content */
+div[data-testid="stMainBlockContainer"] {padding-top: 2.5rem; padding-bottom: 1.5rem;}
 </style>
 <script>
 if (!window.__ptFocusFix) {
