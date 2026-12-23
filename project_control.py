@@ -731,9 +731,35 @@ def _lead_list(title: str, ids: list) -> None:
     if frame is None or not ids:
         st.caption("No inquiries here right now.")
         return
-    shown = frame[frame["id"].isin(ids)]
-    st.dataframe(shown[["Reference", "Project", "Customer", "Lead by", "Engineer", "Received", "Status", "Stage",
-                        "Proposal due"]], hide_index=True, width="stretch", column_config=_LEAD_COLUMNS)
+    columns = ["Reference", "Project", "Customer", "Lead by", "Engineer", "Received", "Status", "Stage", "Proposal due"]
+    shown = frame[frame["id"].isin(ids)].set_index("id")[columns]
+    engineers = [*_merged_options(_ENGINEERS, set(shown["Engineer"]) - {_NOT_ASSIGNED}), _NOT_ASSIGNED]
+    edited = st.data_editor(
+        shown, hide_index=True, width="stretch", key=f"lead_list_{title}",
+        disabled=[c for c in columns if c != "Engineer"],
+        column_config={**_LEAD_COLUMNS, "Engineer": st.column_config.SelectboxColumn(
+            "Engineer ✎", options=engineers, required=True, help="Click a cell to assign an engineer")},
+    )
+    changed = [pid for pid in shown.index if edited.at[pid, "Engineer"] != shown.at[pid, "Engineer"]]
+    samples = [pid for pid in changed if pid < 0]
+    if samples:
+        st.caption(f":orange[:material/info:] {len(samples)} change(s) are on sample (demo) inquiries — "
+                   "those are not saved.")
+    real = [pid for pid in changed if pid > 0]
+    st.caption(f"Assignments are saved as made by **{_current_user()}** on {date.today():%d %b %Y}.")
+    if st.button(f"Save assignments ({len(real)})" if real else "Save assignments", type="primary",
+                 icon=":material/save:", disabled=not real, key=f"lead_list_save_{title}"):
+        projects = {r["id"]: r for r in _saved_projects()}
+        names = []
+        for pid in real:
+            engineer = edited.at[pid, "Engineer"]
+            row = projects.get(int(pid))
+            if row and _assign(row, "" if engineer == _NOT_ASSIGNED else engineer):
+                names.append(f"{row['project']} → {engineer}")
+        if names:
+            st.session_state.projectflow_notice = "Assigned: " + "; ".join(names)
+            _save_changes()
+        st.rerun()
 
 
 def _lead_tiles(frame: pd.DataFrame) -> None:
