@@ -919,12 +919,16 @@ def _loss_chart(frame: pd.DataFrame):
     if lost.empty:
         return None
     data = lost["Lost reason"].fillna(_NOT_RECORDED).value_counts().rename_axis("Reason").reset_index(name="POs lost")
-    bars = alt.Chart(data).mark_bar(cornerRadiusEnd=4, height=14, color="#999999").encode(
-        y=alt.Y("Reason:N", sort="-x", title=None, axis=alt.Axis(labelLimit=170, labelFontSize=11)),
+    # Each reason keeps its own colour (fixed order); "not recorded" stays grey.
+    reasons = [*_LOSS_REASONS, _NOT_RECORDED]
+    bars = alt.Chart(data).mark_bar(cornerRadiusEnd=4, height=14).encode(
+        y=alt.Y("Reason:N", sort=list(data["Reason"]), title=None, axis=alt.Axis(labelLimit=170, labelFontSize=11)),
         x=alt.X("POs lost:Q", title=None, axis=alt.Axis(tickMinStep=1, format="d")),
+        color=alt.Color("Reason:N", scale=alt.Scale(domain=reasons, range=[*_CATEGORICAL[:len(_LOSS_REASONS)], "#999999"]),
+                        legend=None),
         tooltip=[alt.Tooltip("Reason:N"), alt.Tooltip("POs lost:Q")],
     )
-    labels = bars.mark_text(align="left", dx=5, color=_INK_2, fontSize=11).encode(text="POs lost:Q")
+    labels = bars.mark_text(align="left", dx=5, fontSize=11).encode(text="POs lost:Q", color=alt.value(_INK_2))
     return _style((bars + labels).properties(height=alt.Step(22)))
 
 
