@@ -78,6 +78,12 @@ _INQUIRY_NATURE = [
 # Who brings in leads, and the engineers Sir can assign an inquiry to. Other names can be typed in.
 _LEAD_SOURCES = ["Daud Muneer", "Aqsa Naz", "Munawar", "Azeem"]
 _ENGINEERS = ["Shehneen Fatima", "Zamna Rehman", "Sir Azeem", "Sir Munawar", "Mam Aqsa Naz"]
+# Why a proposal or PO was late, and why a PO was not awarded.
+_NONE = "—"
+_DELAY_REASONS = ["Internal approval", "Sourcing / vendor quotations", "Budget approval", "Technical issues / clarifications",
+                  "Margin / pricing", "Client-side delay", "Other"]
+_LOSS_REASONS = ["Price / margin too high", "Technical non-compliance", "Client budget cancelled / on hold",
+                 "Lost to competitor", "Delivery time", "No response from client", "Other"]
 _COMMENT_FIELDS = [
     ("project", "Project"),
     ("customer", "Customer"),
@@ -633,6 +639,10 @@ def _lead_status(project_id: int) -> str:
 _NOT_ASSIGNED = "Not assigned"
 
 
+def _reason(value) -> str | None:
+    return value if value and value != _NONE else None
+
+
 def _leads_frame(projects: list[dict]) -> pd.DataFrame:
     rows = []
     today = date.today()
@@ -653,6 +663,10 @@ def _leads_frame(projects: list[dict]) -> pd.DataFrame:
             "Submitted on": submission.get("date"),
             "Follow-up by": _lifecycle(pid).get("po", {}).get("person") or "—",
             "PO status": _po_status(pid),
+            "Proposal delay": _reason(submission.get("delay_reason")),
+            "PO delay": _reason(_lifecycle(pid).get("po", {}).get("delay_reason")),
+            "Lost reason": _reason(_lifecycle(pid).get("po", {}).get("loss_reason")),
+            "Margin %": float(_lifecycle(pid).get("margin", {}).get("margin_pct") or 0) or None,
         })
     return pd.DataFrame(rows)
 
@@ -782,7 +796,7 @@ def _nature_chart(frame: pd.DataFrame):
         tooltip=[alt.Tooltip("Nature:N"), alt.Tooltip("Inquiries:Q")],
     )
     labels = bars.mark_text(align="left", dx=6, color=_INK_2, fontSize=12).encode(text="Inquiries:Q")
-    return _style((bars + labels).properties(height=alt.Step(17)))
+    return _style((bars + labels).properties(height=alt.Step(18)))
 
 
 def _monthly_chart(frame: pd.DataFrame):
@@ -857,6 +871,79 @@ def _people_chart(frame: pd.DataFrame, field: str, base: list):
     labels = alt.Chart(totals).mark_text(align="left", dx=6, color=_INK_2, fontSize=12).encode(
         y=alt.Y("Person:N", sort=people), x="Inquiries:Q", text="Inquiries:Q")
     return _style((bars + labels).properties(height=alt.Step(28)))
+
+
+_DELAY_SERIES = {"Proposal late": "#257de0", "PO late": "#f47230"}
+_NOT_RECORDED = "Reason not recorded"
+
+
+def _late(frame: pd.DataFrame) -> tuple[pd.Series, pd.Series]:
+    """Late proposals (submitted after the due date, or still open past it) and POs waiting 30+ days."""
+    today = date.today()
+    proposal = frame.apply(lambda r: bool(r["Proposal due"]) and not pd.isna(r["Proposal due"]) and (
+        (r["Submitted on"] is not None and not pd.isna(r["Submitted on"]) and r["Submitted on"] > r["Proposal due"])
+        or (r["Status"] == "Preparing quote" and r["Proposal due"] < today)), axis=1)
+    po = frame.apply(lambda r: r["Status"] == "Quoted · awaiting PO" and r["Submitted on"] is not None
+                     and not pd.isna(r["Submitted on"]) and (today - r["Submitted on"]).days > 30, axis=1)
+    return proposal, po
+
+
+def _delay_chart(frame: pd.DataFrame):
+    late_proposal, late_po = _late(frame)
+    rows = []
+    for stage, column, late in (("Proposal late", "Proposal delay", late_proposal), ("PO late", "PO delay", late_po)):
+        for reason, is_late in zip(frame[column], late):
+            if reason and not pd.isna(reason):
+                rows.append({"Reason": reason, "Delayed": stage})
+            elif is_late:
+                rows.append({"Reason": _NOT_RECORDED, "Delayed": stage})
+    if not rows:
+        return None
+    data = pd.DataFrame(rows).groupby(["Reason", "Delayed"], as_index=False).size().rename(columns={"size": "Count"})
+    order = [*[x for x in _DELAY_REASONS if x in set(data["Reason"])], *([_NOT_RECORDED] if _NOT_RECORDED in set(data["Reason"]) else [])]
+    bars = alt.Chart(data).mark_bar(height=13, stroke="white", strokeWidth=2).encode(
+        y=alt.Y("Reason:N", sort=order, title=None, axis=alt.Axis(labelLimit=170, labelFontSize=11, labelOverlap=False)),
+        x=alt.X("sum(Count):Q", title=None, axis=alt.Axis(tickMinStep=1, format="d")),
+        color=alt.Color("Delayed:N", scale=alt.Scale(domain=list(_DELAY_SERIES), range=list(_DELAY_SERIES.values())),
+                        legend=alt.Legend(orient="top", direction="horizontal", labelFontSize=11, symbolSize=60)),
+        tooltip=[alt.Tooltip("Reason:N"), alt.Tooltip("Delayed:N"), alt.Tooltip("Count:Q")],
+    )
+    totals = data.groupby("Reason", as_index=False)["Count"].sum()
+    labels = alt.Chart(totals).mark_text(align="left", dx=5, color=_INK_2, fontSize=11).encode(
+        y=alt.Y("Reason:N", sort=order), x="Count:Q", text="Count:Q")
+    return _style((bars + labels).properties(height=alt.Step(19)))
+
+
+def _loss_chart(frame: pd.DataFrame):
+    lost = frame[frame["Status"] == "Lost"]
+    if lost.empty:
+        return None
+    data = lost["Lost reason"].fillna(_NOT_RECORDED).value_counts().rename_axis("Reason").reset_index(name="POs lost")
+    bars = alt.Chart(data).mark_bar(cornerRadiusEnd=4, height=14, color="#999999").encode(
+        y=alt.Y("Reason:N", sort="-x", title=None, axis=alt.Axis(labelLimit=170, labelFontSize=11)),
+        x=alt.X("POs lost:Q", title=None, axis=alt.Axis(tickMinStep=1, format="d")),
+        tooltip=[alt.Tooltip("Reason:N"), alt.Tooltip("POs lost:Q")],
+    )
+    labels = bars.mark_text(align="left", dx=5, color=_INK_2, fontSize=11).encode(text="POs lost:Q")
+    return _style((bars + labels).properties(height=alt.Step(22)))
+
+
+def _margin_chart(frame: pd.DataFrame):
+    won = frame[(frame["Status"] == "Won (PO received)") & frame["Margin %"].notna()]
+    if won.empty:
+        return None, None
+    data = won.groupby("Customer", as_index=False).agg(**{"Average margin": ("Margin %", "mean"),
+                                                          "Won": ("Margin %", "size")})
+    bars = alt.Chart(data).mark_bar(cornerRadiusEnd=4, height=14, color="#00b894").encode(
+        y=alt.Y("Customer:N", sort="-x", title=None, axis=alt.Axis(labelLimit=150, labelFontSize=11)),
+        x=alt.X("Average margin:Q", title=None, axis=alt.Axis(format="d", labelExpr="datum.value + '%'")),
+        tooltip=[alt.Tooltip("Customer:N"), alt.Tooltip("Average margin:Q", format=".1f", title="Avg winning margin %"),
+                 alt.Tooltip("Won:Q", title="POs won")],
+    )
+    labels = bars.mark_text(align="left", dx=5, color=_INK_2, fontSize=11).encode(
+        text=alt.Text("Average margin:Q", format=".0f"))
+    overall = won["Margin %"].mean()
+    return _style((bars + labels).properties(height=alt.Step(22))), overall
 
 
 def _selected(event, name: str, field: str) -> str | None:
@@ -934,6 +1021,12 @@ def _demo_leads() -> pd.DataFrame:
             "Proposal due": due, "Days to due": (due - today).days if status == "Preparing quote" else None,
             "Submitted on": submitted, "Follow-up by": "—",
             "PO status": {"Won (PO received)": "Received", "Lost": "Lost"}.get(status, "Awaiting"),
+            "Proposal delay": rng.choices(_DELAY_REASONS, [4, 5, 2, 4, 3, 2, 1])[0]
+            if (submitted and submitted > due) or (status == "Preparing quote" and due < today) else None,
+            "PO delay": rng.choices(_DELAY_REASONS, [1, 1, 5, 3, 3, 4, 1])[0]
+            if status == "Quoted · awaiting PO" and rng.random() < 0.6 else None,
+            "Lost reason": rng.choices(_LOSS_REASONS, [5, 2, 2, 3, 1, 1, 1])[0] if status == "Lost" else None,
+            "Margin %": round(rng.uniform(12, 38)) if status != "Preparing quote" else None,
         })
     return pd.DataFrame(rows)
 
@@ -992,17 +1085,17 @@ def _dashboard() -> None:
     table_height = _TABLE_CARD - 75
     cards = st.columns(3, gap="small")
     with cards[0].container(border=True, height=_TABLE_CARD):
-        st.markdown("**Proposals due**")
+        due_tab, waiting_tab = st.tabs(["Proposals due", "Awaiting PO"])
+    with due_tab:
         due = frame[frame["Status"] == "Preparing quote"].dropna(subset=["Days to due"]).sort_values("Days to due")
         if due.empty:
             st.caption("No open inquiry has a due date. Set **Proposal due by** on the inquiry stage in the "
                        "**Project Tracker**.")
         else:
             due = due.assign(Priority=due["Days to due"].map(_priority))
-            st.dataframe(due[["Project", "Proposal due", "Priority"]], height=table_height,
+            st.dataframe(due[["Project", "Proposal due", "Priority"]], height=table_height - 10,
                          hide_index=True, width="stretch", column_config=_LEAD_COLUMNS)
-    with cards[1].container(border=True, height=_TABLE_CARD):
-        st.markdown("**Awaiting PO**")
+    with waiting_tab:
         waiting = frame[frame["Status"] == "Quoted · awaiting PO"]
         if waiting.empty:
             st.caption("No quoted inquiry is waiting for a PO.")
@@ -1011,8 +1104,31 @@ def _dashboard() -> None:
             waiting = waiting.assign(**{"Days waiting": waiting["Submitted on"].map(
                 lambda d: (today - d).days if d and not pd.isna(d) else None)})
             st.dataframe(waiting[["Project", "Submitted on", "Days waiting"]].sort_values(
-                "Days waiting", ascending=False), height=table_height, hide_index=True, width="stretch",
+                "Days waiting", ascending=False), height=table_height - 10, hide_index=True, width="stretch",
                 column_config=_LEAD_COLUMNS)
+    with cards[1].container(border=True, height=_TABLE_CARD):
+        delay_tab, loss_tab, margin_tab = st.tabs(["Why delayed", "Why POs lost", "Winning margin"])
+        with delay_tab:
+            chart = _delay_chart(frame)
+            if chart is None:
+                st.caption("No late proposals or POs. When one is late, record the reason on the **Proposal "
+                           "submission** or **PO** stage in the **Project Tracker**.")
+            else:
+                st.altair_chart(chart, width="stretch")
+        with loss_tab:
+            chart = _loss_chart(frame)
+            if chart is None:
+                st.caption("No lost POs.")
+            else:
+                st.altair_chart(chart, width="stretch")
+        with margin_tab:
+            chart, overall = _margin_chart(frame)
+            if chart is None:
+                st.caption("Average winning margin appears once a won project has its **Profit margin** stage "
+                           "filled in.")
+            else:
+                st.caption(f"Average profit margin on won POs · overall **{overall:.0f}%**")
+                st.altair_chart(chart, width="stretch")
     with cards[2].container(border=True, height=_TABLE_CARD):
         status = _selected(status_event, "status", "Status")
         recent_tab, customers_tab, activity_tab = st.tabs(
@@ -1285,11 +1401,16 @@ _LIFECYCLE = [
         ("proposal_ref", "Proposal reference", "text"),
         ("quoted_ex_gst", "Quoted price without GST (PKR)", "money"),
         ("quoted_value", "Quoted price with GST (PKR)", "money"),
+        ("delay_reason", "If submitted late: reason for delay", "select", [_NONE, *_DELAY_REASONS]),
+        ("delay_note", "Delay details", "text"),
     ]),
     ("po", "Purchase order (PO)", "PO date", "Followed up by", [
         ("po_status", "PO status", "select", ["Awaiting", "Received", "On hold", "Lost"]),
         ("po_number", "PO number", "text"),
         ("po_value", "PO value (PKR)", "money"),
+        ("delay_reason", "If the PO is delayed: reason", "select", [_NONE, *_DELAY_REASONS]),
+        ("loss_reason", "If lost: why the PO was not awarded", "select", [_NONE, *_LOSS_REASONS]),
+        ("delay_note", "Delay / loss details", "text"),
     ]),
     # ---- Phase 2: project execution (after the PO) ----
     # Purchase request: budget approval (by the CEO) and procurement in one stage
@@ -1709,7 +1830,7 @@ def _stage_details(record: dict, date_label: str, person_label: str, fields: lis
         items.append((person_label, record["person"]))
     for spec in fields:
         value = record.get(spec[0])
-        if value not in (None, "", 0, 0.0):
+        if value not in (None, "", 0, 0.0, _NONE):
             items.append((spec[1], _stage_value_text(spec, value)))
     cols = st.columns(3)
     for index, (label, value) in enumerate(items):
