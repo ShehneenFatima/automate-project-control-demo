@@ -549,10 +549,12 @@ def _pending_approvals() -> list[dict]:
 # ---------------------------------------------------------------------------
 
 # Chart colours (validated: the first three categorical slots pass every colour-blind check together).
-_SERIES = {"BOQ cost": "#257de0", "Quoted (without GST)": "#f47230", "Spent": "#00b894"}
 _BAR = "#257de0"
 _INK_2, _GRID, _AXIS = "#666666", "#e7e7e7", "#c2c2c2"
 _HEALTH_LABEL = {"On track": "🟢 On track", "Needs attention": "🟠 Needs attention", "At risk": "🔴 At risk"}
+# Where a lead stands, in pipeline order. Lost is grey so the live statuses keep the colours.
+_LEAD_STATUS = {"Preparing quote": "#257de0", "Quoted · awaiting PO": "#f47230", "Won (PO received)": "#00b894",
+                "Lost": "#999999"}
 
 
 def _style(chart):
@@ -561,27 +563,43 @@ def _style(chart):
         .configure_view(stroke=None)
         .configure_axis(labelColor=_INK_2, titleColor=_INK_2, gridColor=_GRID, domainColor=_AXIS,
                         tickColor=_AXIS, labelFontSize=12, titleFontSize=12, titleFontWeight="normal")
-        .configure_legend(labelColor=_INK_2, titleColor=_INK_2, orient="top", title=None, labelFontSize=12,
-                          symbolType="square")
+        .configure_legend(labelColor=_INK_2, titleColor=_INK_2, title=None, labelFontSize=12, symbolType="square")
     )
 
 
-def _portfolio_frame(projects: list[dict]) -> pd.DataFrame:
+def _submitted(project_id: int) -> bool:
+    record = _lifecycle(project_id).get("submission", {})
+    return record.get("status") in _CLOSED or bool(record.get("date")) or bool(_quoted_cost(project_id))
+
+
+def _lead_status(project_id: int) -> str:
+    po = _po_status(project_id)
+    if po == "Lost":
+        return "Lost"
+    if po == "Received":
+        return "Won (PO received)"
+    return "Quoted · awaiting PO" if _submitted(project_id) else "Preparing quote"
+
+
+def _leads_frame(projects: list[dict]) -> pd.DataFrame:
     rows = []
+    today = date.today()
     for p in projects:
         pid = p["id"]
-        boq, quoted, spent = _boq_total(pid), _quoted_cost(pid), _actual_cost(pid)
-        target = _delivery_date(p["target_delivery"])
-        po = _po_status(pid)
-        phase = ("PO lost" if po == "Lost" else "Completed" if p["stage"] == "Completed"
-                 else "Execution" if po == "Received" else "Inquiry / quotation")
+        inquiry = _lifecycle(pid).get("inquiry", {})
+        submission = _lifecycle(pid).get("submission", {})
+        due = inquiry.get("due_date")
+        status = _lead_status(pid)
         rows.append({
-            "id": pid, "Project": p["project"], "Customer": p["customer"], "Nature": p.get("nature") or "—",
-            "Phase": phase, "Stage": p["stage"], "Progress": p["progress"], "Health": p["health"],
-            "Submitted": _stage_status(pid, "submission") in _CLOSED or bool(_quoted_cost(pid)),
-            "Target delivery": target, "Days left": (target - date.today()).days,
-            "BOQ cost": boq, "Quoted (without GST)": quoted, "Spent": spent,
-            "Profit": quoted - spent if quoted else None,
+            "id": pid, "Reference": inquiry.get("reference") or "—", "Project": p["project"],
+            "Customer": p["customer"], "Nature": p.get("nature") or "—",
+            "Received": inquiry.get("date"), "Via": inquiry.get("channel") or "—",
+            "Contact": inquiry.get("source") or "—", "Status": status, "Stage": p["stage"],
+            "Health": p["health"], "Proposal due": due,
+            "Days to due": (due - today).days if due and status == "Preparing quote" else None,
+            "Submitted on": submission.get("date"),
+            "Follow-up by": _lifecycle(pid).get("po", {}).get("person") or "—",
+            "PO status": _po_status(pid),
         })
     return pd.DataFrame(rows)
 
@@ -606,103 +624,112 @@ def _dashboard_filters(frame: pd.DataFrame) -> pd.DataFrame:
     return frame
 
 
-def _kpi_tiles(frame: pd.DataFrame) -> None:
-    quoted, spent = frame["Quoted (without GST)"].sum(), frame["Spent"].sum()
-    profit = frame["Profit"].dropna().sum()
-    on_track = int((frame["Health"] == "On track").sum())
-    running = int((frame["Phase"] == "Execution").sum())
-    inquiries = int((frame["Phase"] == "Inquiry / quotation").sum())
-    submitted = frame[frame["Submitted"]]
-    won = int(submitted["Phase"].isin(["Execution", "Completed"]).sum())
-    cols = st.columns(5, border=True)
-    cols[4].metric("Win rate (PO ÷ proposals)", f"{won / len(submitted) * 100:.0f}%" if len(submitted) else "—",
-                   f"{won} of {len(submitted)} proposals won" if len(submitted) else None,
-                   delta_color="off", delta_arrow="off")
-    cols[0].metric("Running projects (after PO)", str(running), f"{inquiries} open inquiries · {on_track} on track",
-                   delta_color="off", delta_arrow="off")
-    cols[1].metric("Quoted value (without GST)", _money(quoted),
-                   f"BOQ cost {_money(frame['BOQ cost'].sum())}", delta_color="off", delta_arrow="off")
-    cols[2].metric("Spent so far", _money(spent),
-                   f"{spent / quoted * 100:.0f}% of quoted value" if quoted else None, delta_color="off",
-                   delta_arrow="off")
-    cols[3].metric("Profit so far", _signed(profit) if quoted else "—",
-                   f"{profit / quoted * 100:.0f}% of quoted value" if quoted else None,
-                   delta_color="normal" if profit >= 0 else "inverse")
+def _priority(days) -> str:
+    if days is None or pd.isna(days):
+        return "—"
+    days = int(days)
+    if days < 0:
+        return f"🔴 Overdue {-days} d"
+    when = "today" if days == 0 else f"{days} d left"
+    return f"🔴 {when}" if days <= 3 else f"🟠 {when}" if days <= 7 else f"🟢 {when}"
 
 
-def _pipeline_chart(frame: pd.DataFrame):
-    counts = frame["Stage"].value_counts()
-    stages = _PROJECT_STAGES + [s for s in counts.index if s not in _PROJECT_STAGES]
-    phase_one = {_STAGE_TITLES[k] for k in _PHASE_1}
-    phase_of = lambda s: ("Phase 1 · to PO" if s in phase_one else
-                          "Phase 2 · execution" if s in {_STAGE_TITLES[k] for k in _PHASE_2} or s == "Completed"
-                          else "Other")
-    data = pd.DataFrame({"Stage": stages, "Projects": [int(counts.get(s, 0)) for s in stages],
-                         "Phase": [phase_of(s) for s in stages]})
-    phases = ["Phase 1 · to PO", "Phase 2 · execution", "Other"]
-    pick = alt.selection_point(fields=["Stage"], name="stage")
-    bars = alt.Chart(data).mark_bar(cornerRadiusEnd=4, height=14).encode(
-        y=alt.Y("Stage:N", sort=stages, title=None, axis=alt.Axis(labelLimit=220)),
-        x=alt.X("Projects:Q", title="Projects", axis=alt.Axis(tickMinStep=1, format="d")),
-        color=alt.Color("Phase:N", scale=alt.Scale(domain=phases, range=["#257de0", "#f47230", "#999999"])),
+_LEAD_COLUMNS = {
+    "Received": st.column_config.DateColumn("Received", format="DD MMM YYYY"),
+    "Proposal due": st.column_config.DateColumn("Proposal due", format="DD MMM YYYY"),
+    "Submitted on": st.column_config.DateColumn("Submitted on", format="DD MMM YYYY"),
+}
+
+
+@st.dialog("Inquiries", width="large")
+def _lead_list(title: str, ids: list) -> None:
+    frame = st.session_state.get("projectflow_lead_frame")
+    st.markdown(f"**{title}** · {len(ids)}")
+    if frame is None or not ids:
+        st.caption("No inquiries here right now.")
+        return
+    shown = frame[frame["id"].isin(ids)]
+    st.dataframe(shown[["Reference", "Project", "Customer", "Nature", "Received", "Status", "Stage",
+                        "Proposal due"]], hide_index=True, width="stretch", column_config=_LEAD_COLUMNS)
+
+
+def _lead_tiles(frame: pd.DataFrame) -> None:
+    today = date.today()
+    preparing = frame[frame["Status"] == "Preparing quote"]
+    days = preparing["Days to due"]
+    received = frame["Received"].map(lambda d: bool(d) and not pd.isna(d) and (d.year, d.month) == (today.year, today.month))
+    won = frame[frame["Status"] == "Won (PO received)"]
+    quoted = frame[frame["Status"] != "Preparing quote"]
+    win_rate = f"Win rate {len(won) / len(quoted) * 100:.0f}% of quoted" if len(quoted) else "No quotes yet"
+    tiles = [
+        ("Open inquiries", "Still being quoted", ":material/inbox:", "blue", preparing),
+        ("New this month", f"Received in {today.strftime('%B')}", ":material/mark_email_unread:", "violet",
+         frame[received]),
+        ("Due in 7 days", "Proposals to submit", ":material/schedule:", "orange", preparing[(days >= 0) & (days <= 7)]),
+        ("Overdue", "Proposals past due", ":material/error:", "red", preparing[days < 0]),
+        ("Awaiting PO", "Quoted to customer", ":material/hourglass_top:", "gray",
+         frame[frame["Status"] == "Quoted · awaiting PO"]),
+        ("POs won", win_rate, ":material/workspace_premium:", "green", won),
+    ]
+    cols = st.columns(len(tiles), border=True)
+    for col, (label, note, icon, color, rows) in zip(cols, tiles):
+        with col:
+            with st.container(horizontal=True, vertical_alignment="center", gap="small"):
+                st.markdown(f"### :{color}-background[:{color}[{icon}]]", width="content")
+                with st.container(gap=None):
+                    st.markdown(f"**{label}**")
+                    st.markdown(f"## {len(rows)}")
+            st.caption(note)
+            if st.button("View all", icon=":material/arrow_forward:", icon_position="right", type="tertiary",
+                         key=f"dash_tile_{label}"):
+                _lead_list(f"{label} · {note}", list(rows["id"]))
+
+
+def _status_donut(frame: pd.DataFrame):
+    counts = frame["Status"].value_counts()
+    total = int(counts.sum())
+    data = pd.DataFrame({"Status": list(_LEAD_STATUS), "Inquiries": [int(counts.get(s, 0)) for s in _LEAD_STATUS]})
+    data["Label"] = [f"{s}  {n} ({n / total * 100:.0f}%)" for s, n in zip(data["Status"], data["Inquiries"])]
+    pick = alt.selection_point(fields=["Status"], name="status")
+    arc = alt.Chart(data).mark_arc(innerRadius=62, outerRadius=100, stroke="white", strokeWidth=2).encode(
+        theta=alt.Theta("Inquiries:Q", stack=True),
+        color=alt.Color("Label:N", sort=list(data["Label"]),
+                        scale=alt.Scale(domain=list(data["Label"]), range=list(_LEAD_STATUS.values())),
+                        legend=alt.Legend(orient="right", labelLimit=260)),
         opacity=alt.condition(pick, alt.value(1), alt.value(0.35)),
-        tooltip=[alt.Tooltip("Stage:N"), alt.Tooltip("Phase:N"), alt.Tooltip("Projects:Q")],
-    ).add_params(pick)
-    labels = alt.Chart(data).transform_filter("datum.Projects > 0").mark_text(
-        align="left", dx=6, color=_INK_2, fontSize=12).encode(
-        y=alt.Y("Stage:N", sort=stages), x="Projects:Q", text="Projects:Q")
-    return _style((bars + labels).properties(height=max(220, 26 * len(stages))))
+        order=alt.Order("order:Q"),
+        tooltip=[alt.Tooltip("Status:N"), alt.Tooltip("Inquiries:Q")],
+    ).transform_calculate(order=f"indexof({list(_LEAD_STATUS)}, datum.Status)").add_params(pick)
+    caption = alt.Chart(pd.DataFrame({"t": ["Total"]})).mark_text(dy=-14, fontSize=13, color=_INK_2).encode(text="t:N")
+    number = alt.Chart(pd.DataFrame({"t": [str(total)]})).mark_text(dy=12, fontSize=28, fontWeight="bold",
+                                                                    color="#31333f").encode(text="t:N")
+    return _style((arc + caption + number).properties(height=230))
 
 
-def _cost_chart(frame: pd.DataFrame):
-    data = frame.melt(id_vars=["Project"], value_vars=list(_SERIES), var_name="Figure", value_name="PKR")
-    pick = alt.selection_point(fields=["Project"], name="project")
-    chart = alt.Chart(data).mark_bar(cornerRadiusEnd=4).encode(
-        y=alt.Y("Project:N", title=None, axis=alt.Axis(labelLimit=200), scale=alt.Scale(paddingInner=0.35)),
-        yOffset=alt.YOffset("Figure:N", sort=list(_SERIES), scale=alt.Scale(paddingInner=0.15)),
-        x=alt.X("PKR:Q", title="PKR", axis=alt.Axis(format="~s")),
-        color=alt.Color("Figure:N", scale=alt.Scale(domain=list(_SERIES), range=list(_SERIES.values())),
-                        sort=list(_SERIES)),
-        opacity=alt.condition(pick, alt.value(1), alt.value(0.35)),
-        tooltip=[alt.Tooltip("Project:N"), alt.Tooltip("Figure:N"), alt.Tooltip("PKR:Q", format=",.0f")],
-    ).add_params(pick)
-    return _style(chart.properties(height=max(180, 100 * frame["Project"].nunique())))
+def _nature_chart(frame: pd.DataFrame):
+    data = frame["Nature"].value_counts().rename_axis("Nature").reset_index(name="Inquiries")
+    bars = alt.Chart(data).mark_bar(cornerRadiusEnd=4, height=14, color=_BAR).encode(
+        y=alt.Y("Nature:N", sort="-x", title=None, axis=alt.Axis(labelLimit=190)),
+        x=alt.X("Inquiries:Q", title=None, axis=alt.Axis(tickMinStep=1, format="d")),
+        tooltip=[alt.Tooltip("Nature:N"), alt.Tooltip("Inquiries:Q")],
+    )
+    labels = bars.mark_text(align="left", dx=6, color=_INK_2, fontSize=12).encode(text="Inquiries:Q")
+    return _style((bars + labels).properties(height=max(200, 30 * len(data))))
 
 
-def _spend_charts(project_ids: set) -> None:
-    rows = [r for r in _data()["expenses"] if r.get("project_id") in project_ids]
-    left, right = st.columns(2, border=True)
-    with left:
-        st.markdown("**Spending by head**")
-        if not rows:
-            st.caption("No expenses recorded yet — add them on **Procurement**.")
-        else:
-            heads = pd.DataFrame(rows).groupby("category", as_index=False)["amount"].sum().rename(
-                columns={"category": "Head", "amount": "PKR"}).sort_values("PKR", ascending=False)
-            bars = alt.Chart(heads).mark_bar(cornerRadiusEnd=4, height=14, color=_BAR).encode(
-                y=alt.Y("Head:N", sort="-x", title=None, axis=alt.Axis(labelLimit=200)),
-                x=alt.X("PKR:Q", title="PKR", axis=alt.Axis(format="~s")),
-                tooltip=[alt.Tooltip("Head:N"), alt.Tooltip("PKR:Q", format=",.0f")],
-            )
-            labels = bars.mark_text(align="left", dx=6, color=_INK_2, fontSize=12).encode(
-                text=alt.Text("PKR:Q", format="~s"))
-            st.altair_chart(_style((bars + labels).properties(height=max(160, 34 * len(heads)))), width="stretch")
-    with right:
-        st.markdown("**Spending by month**")
-        dated = [r for r in rows if r.get("date")]
-        if not dated:
-            st.caption("Monthly spending appears once expenses have dates.")
-        else:
-            months = pd.DataFrame({"Month": [pd.Timestamp(r["date"]).to_period("M").to_timestamp() for r in dated],
-                                   "PKR": [float(r["amount"]) for r in dated]}).groupby("Month", as_index=False).sum()
-            chart = alt.Chart(months).mark_bar(cornerRadiusTopLeft=4, cornerRadiusTopRight=4, width={"band": 0.6},
-                                               color=_BAR).encode(
-                x=alt.X("yearmonth(Month):O", title=None, axis=alt.Axis(labelAngle=0, format="%b %Y")),
-                y=alt.Y("PKR:Q", title="PKR", axis=alt.Axis(format="~s")),
-                tooltip=[alt.Tooltip("yearmonth(Month):T", title="Month", format="%B %Y"),
-                         alt.Tooltip("PKR:Q", format=",.0f")],
-            )
-            st.altair_chart(_style(chart.properties(height=220)), width="stretch")
+def _monthly_chart(frame: pd.DataFrame):
+    this_month = pd.Timestamp(date.today()).to_period("M")
+    months = [this_month - i for i in range(5, -1, -1)]
+    dated = [pd.Timestamp(d).to_period("M") for d in frame["Received"] if d and not pd.isna(d)]
+    data = pd.DataFrame({"Month": [m.to_timestamp() for m in months], "Inquiries": [dated.count(m) for m in months]})
+    bars = alt.Chart(data).mark_bar(cornerRadiusTopLeft=4, cornerRadiusTopRight=4, width={"band": 0.6},
+                                    color=_BAR).encode(
+        x=alt.X("yearmonth(Month):O", title=None, axis=alt.Axis(labelAngle=0, format="%b %Y")),
+        y=alt.Y("Inquiries:Q", title=None, axis=alt.Axis(tickMinStep=1, format="d")),
+        tooltip=[alt.Tooltip("yearmonth(Month):T", title="Month", format="%B %Y"), alt.Tooltip("Inquiries:Q")],
+    )
+    labels = bars.mark_text(dy=-8, color=_INK_2, fontSize=12).encode(text="Inquiries:Q")
+    return _style((bars + labels).properties(height=230))
 
 
 def _selected(event, name: str, field: str) -> str | None:
@@ -713,120 +740,93 @@ def _selected(event, name: str, field: str) -> str | None:
         return None
 
 
-def _project_detail(row: pd.Series) -> None:
-    pid = int(row["id"])
-    statuses = {key: _stage_status(pid, key) for key, *_ in _LIFECYCLE}
-    with st.container(border=True):
-        with st.container(horizontal=True, vertical_alignment="center"):
-            with st.container(width="stretch"):
-                st.markdown(f"#### {row['Project']}")
-                st.caption(f"{row['Customer']} · {row['Nature']} · {_HEALTH_LABEL.get(row['Health'], row['Health'])}")
-            days = int(row["Days left"])
-            st.metric("Target delivery", row["Target delivery"].strftime("%d %b %Y"),
-                      f"{days} days left" if days >= 0 else f"{-days} days late",
-                      delta_color="normal" if days >= 0 else "inverse", delta_arrow="off", width="content")
-        st.progress(int(row["Progress"]) / 100, text=f"{row['Progress']}% · current stage: **{row['Stage']}**")
-        number = 0
-        for phase_title, keys in _PHASES:
-            badges = []
-            for key in keys:
-                number += 1
-                status = statuses[key]
-                settled = _stage_settled(pid, key, status)
-                color = "green" if settled else ("blue" if status == "In progress" else "gray")
-                mark = "✓" if settled else ("●" if status == "In progress" else "○")
-                badges.append(f":{color}-badge[{mark} {number}. {_STAGE_TITLES[key]}]")
-            st.markdown(f"**{phase_title}**  \n" + " ".join(badges))
-        _cost_heads(pid)
-        latest = sorted(_deliveries(pid), key=lambda r: r.get("date") or date.min)
-        if latest:
-            last = latest[-1]
-            st.caption(f"Latest delivery / testing: **{last['activity']}** · {last['result']}"
-                       + (f" · {last['date'].strftime('%d %b %Y')}" if last.get("date") else ""))
+def _by_received(frame: pd.DataFrame) -> pd.DataFrame:
+    return frame.assign(_d=frame["Received"].map(lambda d: d if d and not pd.isna(d) else date.min)).sort_values(
+        "_d", ascending=False).drop(columns="_d")
 
 
-def _attention(frame: pd.DataFrame) -> list[str]:
-    alerts = []
-    for _, r in frame.iterrows():
-        if r["Health"] != "On track":
-            alerts.append(f"{_HEALTH_LABEL.get(r['Health'], r['Health'])} — **{r['Project']}** ({r['Customer']})")
-        if r["Quoted (without GST)"] and r["Spent"] > r["Quoted (without GST)"]:
-            alerts.append(f"💸 **{r['Project']}** has spent {_money(r['Spent'])}, more than its quote "
-                          f"{_money(r['Quoted (without GST)'])}")
-        if r["Progress"] < 100 and r["Days left"] < 0:
-            alerts.append(f"⏰ **{r['Project']}** is {-int(r['Days left'])} days past its target delivery")
-        elif r["Progress"] < 100 and r["Days left"] <= 14:
-            alerts.append(f"📅 **{r['Project']}** is due in {int(r['Days left'])} days ({r['Progress']}% done)")
-    alerts += [f"📝 Design under review — **{p['Item'].removeprefix('Design · ')}** ({p['Project']})"
-               for p in _pending_approvals()]
-    return alerts
+def _customer_overview(frame: pd.DataFrame) -> pd.DataFrame:
+    rows = []
+    for customer, group in frame.groupby("Customer"):
+        quoted = int((group["Status"] != "Preparing quote").sum())
+        won = int((group["Status"] == "Won (PO received)").sum())
+        rows.append({"Customer": customer, "Inquiries": len(group), "Quoted": quoted, "Won": won,
+                     "Lost": int((group["Status"] == "Lost").sum()),
+                     "Win rate": round(won / quoted * 100) if quoted else None})
+    return pd.DataFrame(rows).sort_values(["Inquiries", "Won"], ascending=False)
 
 
 def _dashboard() -> None:
     st.caption(date.today().strftime("%A, %d %B %Y").upper())
-    st.title("Project portfolio")
+    st.title("Leads dashboard")
     projects = _saved_projects()
     if not projects:
-        st.info("No projects yet. Add one on the **Projects** page to see the dashboard.")
+        st.info("No inquiries yet. Add one on the **Projects** page to see the dashboard.")
         return
-    frame = _dashboard_filters(_portfolio_frame(projects))
+    frame = _dashboard_filters(_leads_frame(projects))
     if frame.empty:
-        st.warning("No projects match these filters.")
+        st.warning("No inquiries match these filters.")
         return
-    _kpi_tiles(frame)
+    st.session_state.projectflow_lead_frame = frame
+    _lead_tiles(frame)
 
-    left, right = st.columns(2, border=True)
+    left, middle, right = st.columns(3, border=True)
     with left:
-        st.markdown("**Where projects stand**")
-        st.caption("Click a stage to list its projects below.")
-        stage_event = st.altair_chart(_pipeline_chart(frame), width="stretch", on_select="rerun", key="dash_stage")
+        st.markdown("**Lead status**")
+        st.caption("Click a status to list its inquiries below.")
+        status_event = st.altair_chart(_status_donut(frame), width="stretch", on_select="rerun", key="dash_status")
+    with middle:
+        st.markdown("**Inquiries by nature**")
+        st.altair_chart(_nature_chart(frame), width="stretch")
     with right:
-        st.markdown("**BOQ cost, quote and spend by project**")
-        st.caption("Click a project to see its details below.")
-        cost_event = st.altair_chart(_cost_chart(frame), width="stretch", on_select="rerun", key="dash_cost")
-    _spend_charts(set(frame["id"]))
+        st.markdown("**New inquiries** :gray[(last 6 months)]")
+        st.altair_chart(_monthly_chart(frame), width="stretch")
+        if frame["Received"].map(lambda d: not d or pd.isna(d)).any():
+            st.caption("Inquiries without a received date are not counted here.")
 
-    stage = _selected(stage_event, "stage", "Stage")
-    table = frame[frame["Stage"] == stage] if stage else frame
-    st.subheader("Projects" + (f" · {stage}" if stage else ""))
-    shown = table.assign(Health=table["Health"].map(lambda h: _HEALTH_LABEL.get(h, h)))
-    table_event = st.dataframe(
-        shown.drop(columns=["id", "Days left", "Submitted"]), hide_index=True, width="stretch", key="dash_table",
-        on_select="rerun", selection_mode="single-row",
-        column_config={
-            "Progress": st.column_config.ProgressColumn("Progress", min_value=0, max_value=100, format="%d%%"),
-            "Target delivery": st.column_config.DateColumn("Target delivery", format="DD MMM YYYY"),
-            **{name: st.column_config.NumberColumn(name, format="localized") for name in
-               ["BOQ cost", "Quoted (without GST)", "Spent", "Profit"]},
-        },
-    )
-    rows = table_event.selection.rows if table_event else []
-    picked = _selected(cost_event, "project", "Project")
-    if rows:
-        detail = table.iloc[rows[0]]
-    elif picked and picked in set(frame["Project"]):
-        detail = frame[frame["Project"] == picked].iloc[0]
-    else:
-        detail = table.iloc[0] if len(table) else frame.iloc[0]
-    st.caption("Showing **" + str(detail["Project"]) + "** · select another project in the table or the chart "
-               "to see its stages, costs and delivery.")
-    _project_detail(detail)
-
-    left, right = st.columns(2, border=True)
+    left, middle, right = st.columns(3, border=True)
     with left:
-        st.markdown("**Needs attention**")
-        alerts = _attention(frame)
-        for message in alerts:
-            st.markdown(f"- {message}")
-        if not alerts:
-            st.success("Nothing needs attention right now.", icon=":material/check_circle:")
+        status = _selected(status_event, "status", "Status")
+        st.markdown("**" + (status if status else "Recent inquiries") + "**")
+        recent = _by_received(frame[frame["Status"] == status] if status else frame)
+        st.dataframe(recent[["Project", "Customer", "Received"]].head(8), hide_index=True,
+                     width="stretch", column_config=_LEAD_COLUMNS)
+    with middle:
+        st.markdown("**Proposals due**")
+        due = frame[frame["Status"] == "Preparing quote"].dropna(subset=["Days to due"]).sort_values("Days to due")
+        if due.empty:
+            st.caption("No open inquiry has a due date. Set **Proposal due by** on the inquiry stage in the "
+                       "**Project Tracker**.")
+        else:
+            due = due.assign(Priority=due["Days to due"].map(_priority))
+            st.dataframe(due[["Project", "Proposal due", "Priority"]].head(8),
+                         hide_index=True, width="stretch", column_config=_LEAD_COLUMNS)
+    with right:
+        st.markdown("**Awaiting PO**")
+        waiting = frame[frame["Status"] == "Quoted · awaiting PO"]
+        if waiting.empty:
+            st.caption("No quoted inquiry is waiting for a PO.")
+        else:
+            today = date.today()
+            waiting = waiting.assign(**{"Days waiting": waiting["Submitted on"].map(
+                lambda d: (today - d).days if d and not pd.isna(d) else None)})
+            st.dataframe(waiting[["Project", "Submitted on", "Days waiting"]].sort_values(
+                "Days waiting", ascending=False).head(8), hide_index=True, width="stretch",
+                column_config=_LEAD_COLUMNS)
+
+    left, right = st.columns([3, 2], border=True)
+    with left:
+        st.markdown("**Customer overview**")
+        st.dataframe(_customer_overview(frame), hide_index=True, width="stretch", column_config={
+            "Win rate": st.column_config.ProgressColumn("Win rate", min_value=0, max_value=100, format="%d%%")})
     with right:
         st.markdown("**Recent activity**")
-        activity = _data().get("activity", [])
+        # Lead and project events only: money entries (expenses, budgets) stay on Procurement.
+        activity = [a for a in _data().get("activity", []) if "PKR" not in a["event"]]
         for entry in reversed(activity[-8:]):
             st.markdown(f"- {entry['event']} :gray[· {entry['date'].strftime('%d %b %Y')}]")
         if not activity:
-            st.caption("Activity appears here as projects and records are added.")
+            st.caption("Activity appears here as inquiries and records are added.")
 
 
 def _projects() -> None:
@@ -1060,6 +1060,7 @@ _LIFECYCLE = [
         ("email", "Contact email", "text"),
         ("channel", "Received via", "select", ["Email", "Phone", "Site visit", "Tender / portal", "Other"]),
         ("reference", "Inquiry reference", "text"),
+        ("due_date", "Proposal due by", "date"),
     ]),
     ("site_survey", "Site survey visits", "Date", "Responsible", []),
     ("architecture", "System architecture", "Date", "Prepared by", [
@@ -1473,6 +1474,8 @@ def _field_widget(spec: tuple, current, key: str, project_id: int):
         return st.number_input(label, min_value=0.0, step=10000.0, value=float(current or 0), format="%.0f", key=key)
     if kind == "percent":
         return st.number_input(label, min_value=0.0, step=1.0, value=float(current or 0), key=key)
+    if kind == "date":
+        return st.date_input(label, value=current or None, format="DD/MM/YYYY", key=key)
     options = spec[3]
     return st.selectbox(label, options, index=options.index(current) if current in options else 0, key=key)
 
@@ -1487,6 +1490,8 @@ def _stage_value_text(spec: tuple, value) -> str:
         return _money(value)
     if kind == "percent":
         return f"{value:g}%"
+    if kind == "date":
+        return value.strftime("%d %b %Y")
     return str(value)
 
 
