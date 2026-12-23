@@ -928,20 +928,39 @@ def _loss_chart(frame: pd.DataFrame):
     return _style((bars + labels).properties(height=alt.Step(22)))
 
 
-def _margin_chart(frame: pd.DataFrame):
-    won = frame[(frame["Status"] == "Won (PO received)") & frame["Margin %"].notna()]
+# Validated categorical palette (fixed order). A client keeps its colour whatever the filters show.
+_CATEGORICAL = ["#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac", "#008a17", "#6a4ce2", "#ec4647"]
+
+
+def _won_margins(frame: pd.DataFrame) -> pd.DataFrame:
+    return frame[(frame["Status"] == "Won (PO received)") & frame["Margin %"].notna()]
+
+
+def _margin_clients(frame: pd.DataFrame) -> list[str]:
+    """The (at most 8) clients with the most won POs, alphabetically: the colour order."""
+    won = _won_margins(frame)["Customer"].value_counts()
+    return sorted(won.index[:len(_CATEGORICAL)])
+
+
+def _margin_chart(frame: pd.DataFrame, clients: list[str]):
+    won = _won_margins(frame)
+    won = won[won["Customer"].isin(clients)]
     if won.empty:
         return None, None
     data = won.groupby("Customer", as_index=False).agg(**{"Average margin": ("Margin %", "mean"),
                                                           "Won": ("Margin %", "size")})
-    bars = alt.Chart(data).mark_bar(cornerRadiusEnd=4, height=14, color="#00b894").encode(
-        y=alt.Y("Customer:N", sort="-x", title=None, axis=alt.Axis(labelLimit=150, labelFontSize=11)),
+    data["Label"] = data["Average margin"].map(lambda m: f"{m:.0f}%")
+    order = list(data.sort_values("Average margin", ascending=False)["Customer"])
+    bars = alt.Chart(data).mark_bar(cornerRadiusEnd=4, height=14).encode(
+        y=alt.Y("Customer:N", sort=order, title=None, axis=alt.Axis(labelLimit=150, labelFontSize=11)),
         x=alt.X("Average margin:Q", title=None, axis=alt.Axis(format="d", labelExpr="datum.value + '%'")),
+        color=alt.Color("Customer:N", scale=alt.Scale(domain=clients, range=_CATEGORICAL[:len(clients)]), legend=None),
         tooltip=[alt.Tooltip("Customer:N"), alt.Tooltip("Average margin:Q", format=".1f", title="Avg winning margin %"),
                  alt.Tooltip("Won:Q", title="POs won")],
     )
-    labels = bars.mark_text(align="left", dx=5, color=_INK_2, fontSize=11).encode(
-        text=alt.Text("Average margin:Q", format=".0f"))
+    labels = alt.Chart(data).mark_text(align="left", dx=5, color=_INK_2, fontSize=11).encode(
+        y=alt.Y("Customer:N", sort=order),
+        x="Average margin:Q", text="Label:N")
     overall = won["Margin %"].mean()
     return _style((bars + labels).properties(height=alt.Step(22))), overall
 
@@ -994,16 +1013,16 @@ def _demo_leads() -> pd.DataFrame:
     phase_1 = [_STAGE_TITLES[k] for k in ("architecture", "boq", "drawings", "cost_sheet", "margin")]
     phase_2 = [_STAGE_TITLES[k] for k in _PHASE_2]
     rows = []
-    for n in range(1, 33):
+    for n in range(1, 41):
         age = int(rng.triangular(0, 180, 20))  # more inquiries in recent months
         received = date.fromordinal(today.toordinal() - age)
         name, nature = rng.choice(_DEMO_JOBS)
         roll = rng.random()
         if age < 25 or (age < 45 and roll < 0.4):
             status = "Preparing quote"
-        elif roll < 0.55:
+        elif roll < 0.45:
             status = "Quoted · awaiting PO"
-        elif roll < 0.85:
+        elif roll < 0.87:
             status = "Won (PO received)"
         else:
             status = "Lost"
@@ -1050,8 +1069,10 @@ def _dashboard() -> None:
     if not frames:
         st.info("No inquiries yet. Add one on the **Projects** page, or turn on **Demo data**.")
         return
+    everything = pd.concat(frames, ignore_index=True)
+    margin_clients = _margin_clients(everything)
     with filters_slot:
-        frame = _dashboard_filters(pd.concat(frames, ignore_index=True))
+        frame = _dashboard_filters(everything)
     if frame.empty:
         st.warning("No inquiries match these filters.")
         return
@@ -1122,12 +1143,13 @@ def _dashboard() -> None:
             else:
                 st.altair_chart(chart, width="stretch")
         with margin_tab:
-            chart, overall = _margin_chart(frame)
+            chart, overall = _margin_chart(frame, margin_clients)
             if chart is None:
                 st.caption("Average winning margin appears once a won project has its **Profit margin** stage "
                            "filled in.")
             else:
-                st.caption(f"Average profit margin on won POs · overall **{overall:.0f}%**")
+                st.caption(f"Average profit margin on won POs · overall **{overall:.0f}%**"
+                           + (" · top 8 clients by POs won" if _won_margins(frame)["Customer"].nunique() > 8 else ""))
                 st.altair_chart(chart, width="stretch")
     with cards[2].container(border=True, height=_TABLE_CARD):
         status = _selected(status_event, "status", "Status")
