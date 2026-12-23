@@ -375,15 +375,41 @@ def _save_project_row(project_id: int) -> None:
     if missing:
         st.session_state.projectflow_error = "Enter the " + ", ".join(missing) + " before saving."
         return
-    newly_assigned = draft["assigned_to"] and draft["assigned_to"] != row.get("assigned_to", "")
+    engineer = draft.pop("assigned_to")
     row.update(draft)
     row["saved"] = True
-    if newly_assigned:
-        _log(f"Assigned · {row['project']} → {draft['assigned_to']}")
+    _assign(row, engineer)
     _clear_row_widgets(project_id)
     _editing().discard(project_id)
     st.session_state.projectflow_notice = f"{row['project']} saved."
     _log(f"Project saved · {row['project']} · {row['customer']}")
+
+
+def _current_user() -> str:
+    return str(st.session_state.get("user") or "unknown user")
+
+
+def _assign(row: dict, engineer: str) -> bool:
+    """Assign (or unassign) an engineer, keeping who did it and when, for accountability."""
+    engineer = (engineer or "").strip()
+    if engineer == (row.get("assigned_to") or ""):
+        return False
+    by, today = _current_user(), date.today()
+    row.update(assigned_to=engineer, assigned_by=by, assigned_on=today)
+    row.setdefault("assignments", []).append({"engineer": engineer or _NOT_ASSIGNED, "by": by, "date": today})
+    st.session_state.pop(_field_key(row["id"], "assigned_to"), None)  # Projects page shows the new value
+    if engineer:
+        _log(f"Assigned · {row['project']} → {engineer} · by {by}")
+    else:
+        _log(f"Unassigned · {row['project']} · by {by}")
+    return True
+
+
+def _assignment_note(row: dict) -> str:
+    if not row.get("assigned_by"):
+        return ""
+    when = row.get("assigned_on")
+    return f"Assigned by {row['assigned_by']}" + (f" on {when.strftime('%d %b %Y')}" if when else "")
 
 
 def _delete_project(project_id: int) -> None:
@@ -469,7 +495,8 @@ def _project_view_row(row: dict) -> None:
     cols[2].write(row.get("nature") or "—")
     cols[3].write(row.get("lead_by") or "—")
     if row.get("assigned_to"):
-        cols[4].markdown(f":blue-badge[:material/engineering: {row['assigned_to']}]")
+        cols[4].markdown(f":blue-badge[:material/engineering: {row['assigned_to']}]",
+                         help=_assignment_note(row) or None)
     else:
         cols[4].markdown(":orange-badge[Not assigned]")
     cols[5].write(row["stage"])
@@ -773,6 +800,42 @@ def _monthly_chart(frame: pd.DataFrame):
     return _style((bars + labels).properties(height=190))
 
 
+@st.dialog("Assign an engineer", width="medium")
+def _assign_dialog() -> None:
+    projects = _saved_projects()
+    if not projects:
+        st.info("No saved projects yet. Sample (demo) inquiries can't be assigned — add real ones on **Projects**.")
+        return
+    # Unassigned first, newest first within each group.
+    projects = sorted(projects, key=lambda r: (bool(r.get("assigned_to")), -r["id"]))
+    labels = {r["id"]: f"{r['project']} · {r['customer']}" + ("" if r.get("assigned_to") else "  (not assigned)")
+              for r in projects}
+    pid = st.selectbox("Project", list(labels), format_func=labels.get, key="assign_project")
+    row = next(r for r in projects if r["id"] == pid)
+    if row.get("assigned_to"):
+        st.caption(f"Now: **{row['assigned_to']}** · {_assignment_note(row) or 'assigned before history was kept'}")
+    engineers = _merged_options(_ENGINEERS, {r.get("assigned_to", "") for r in projects})
+    engineer = st.selectbox("Engineer", engineers, index=_index_of(engineers, row.get("assigned_to"), None),
+                            placeholder="Choose an engineer", accept_new_options=True, key=f"assign_engineer_{pid}")
+    st.caption(f"Saved as assigned by **{_current_user()}** on {date.today():%d %b %Y}.")
+    with st.container(horizontal=True):
+        if st.button("Save assignment", type="primary", icon=":material/save:", disabled=not engineer):
+            if _assign(row, engineer):
+                st.session_state.projectflow_notice = f"{row['project']} assigned to {engineer}."
+                _save_changes()
+            st.rerun()
+        if row.get("assigned_to") and st.button("Remove assignment", icon=":material/person_remove:"):
+            _assign(row, "")
+            st.session_state.projectflow_notice = f"{row['project']} is no longer assigned."
+            _save_changes()
+            st.rerun()
+    history = row.get("assignments", [])
+    if history:
+        st.markdown("**History**")
+        for h in reversed(history):
+            st.markdown(f"- {h['date']:%d %b %Y} · **{h['engineer']}** · by {h['by']}")
+
+
 def _people_chart(frame: pd.DataFrame, field: str, base: list):
     """Inquiries per person, split by lead status (same colours as the Lead status donut)."""
     people = _merged_options(base, set(frame[field]) - {"—", _NOT_ASSIGNED})
@@ -916,12 +979,15 @@ def _dashboard() -> None:
         st.markdown("**Leads by sender**", help="Bar colours follow Lead status.")
         st.altair_chart(_people_chart(frame, "Lead by", _LEAD_SOURCES), width="stretch")
     with cards[3].container(border=True, height=_CARD):
-        st.markdown("**Engineer workload**", help="Bar colours follow Lead status.")
+        with st.container(horizontal=True, vertical_alignment="center"):
+            st.markdown("**Engineer workload**", help="Bar colours follow Lead status.", width="stretch")
+            if st.button("Assign", icon=":material/person_add:", type="tertiary", key="dash_assign"):
+                _assign_dialog()
         st.altair_chart(_people_chart(frame, "Engineer", _ENGINEERS), width="stretch")
         unassigned = int(((frame["Engineer"] == _NOT_ASSIGNED) & (frame["Status"] == "Preparing quote")).sum())
         if unassigned:
             st.caption(f":orange[:material/person_alert:] {unassigned} open inquir{'y' if unassigned == 1 else 'ies'} "
-                       "not assigned — assign on **Projects**.")
+                       "not assigned — click **Assign**.")
 
     table_height = _TABLE_CARD - 75
     cards = st.columns(3, gap="small")
