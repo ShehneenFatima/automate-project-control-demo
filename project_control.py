@@ -814,11 +814,16 @@ def _monthly_chart(frame: pd.DataFrame):
     return _style((bars + labels).properties(height=190))
 
 
-@st.dialog("Assign an engineer", width="medium")
-def _assign_dialog() -> None:
+def _assign_panel() -> None:
+    """Assign an engineer right on the dashboard; who assigned it and when is saved with the project."""
     projects = _saved_projects()
+    unassigned = sum(not r.get("assigned_to") for r in projects)
+    with st.container(horizontal=True, vertical_alignment="center"):
+        st.markdown("**Assign engineer**", width="stretch")
+        if unassigned:
+            st.markdown(f":orange-badge[{unassigned} not assigned]", width="content")
     if not projects:
-        st.info("No saved projects yet. Sample (demo) inquiries can't be assigned — add real ones on **Projects**.")
+        st.caption("No saved projects yet. Sample (demo) inquiries can't be assigned — add real ones on **Projects**.")
         return
     # Unassigned first, newest first within each group.
     projects = sorted(projects, key=lambda r: (bool(r.get("assigned_to")), -r["id"]))
@@ -826,28 +831,32 @@ def _assign_dialog() -> None:
               for r in projects}
     pid = st.selectbox("Project", list(labels), format_func=labels.get, key="assign_project")
     row = next(r for r in projects if r["id"] == pid)
-    if row.get("assigned_to"):
-        st.caption(f"Now: **{row['assigned_to']}** · {_assignment_note(row) or 'assigned before history was kept'}")
     engineers = _merged_options(_ENGINEERS, {r.get("assigned_to", "") for r in projects})
     engineer = st.selectbox("Engineer", engineers, index=_index_of(engineers, row.get("assigned_to"), None),
                             placeholder="Choose an engineer", accept_new_options=True, key=f"assign_engineer_{pid}")
-    st.caption(f"Saved as assigned by **{_current_user()}** on {date.today():%d %b %Y}.")
-    with st.container(horizontal=True):
-        if st.button("Save assignment", type="primary", icon=":material/save:", disabled=not engineer):
+    with st.container(horizontal=True, vertical_alignment="center", gap="small"):
+        if st.button("Save", type="primary", icon=":material/save:", key="assign_save",
+                     disabled=not engineer or engineer == row.get("assigned_to"),
+                     help=f"Saved as assigned by {_current_user()} on {date.today():%d %b %Y}"):
             if _assign(row, engineer):
                 st.session_state.projectflow_notice = f"{row['project']} assigned to {engineer}."
                 _save_changes()
             st.rerun()
-        if row.get("assigned_to") and st.button("Remove assignment", icon=":material/person_remove:"):
+        if row.get("assigned_to") and st.button("", icon=":material/person_remove:", key="assign_remove",
+                                                help="Remove this assignment"):
             _assign(row, "")
             st.session_state.projectflow_notice = f"{row['project']} is no longer assigned."
             _save_changes()
             st.rerun()
-    history = row.get("assignments", [])
-    if history:
-        st.markdown("**History**")
-        for h in reversed(history):
-            st.markdown(f"- {h['date']:%d %b %Y} · **{h['engineer']}** · by {h['by']}")
+        history = row.get("assignments", [])
+        with st.popover("", icon=":material/history:", help="Assignment history", key="assign_history"):
+            if row.get("assigned_to"):
+                st.caption(f"Now: **{row['assigned_to']}** · "
+                           f"{_assignment_note(row) or 'assigned before history was kept'}")
+            for h in reversed(history):
+                st.markdown(f"- {h['date']:%d %b %Y} · **{h['engineer']}** · by {h['by']}")
+            if not history and not row.get("assigned_to"):
+                st.caption("Not assigned yet.")
 
 
 def _people_chart(frame: pd.DataFrame, field: str, base: list):
@@ -1097,15 +1106,7 @@ def _dashboard() -> None:
         st.markdown("**Leads by sender**", help="Bar colours follow Lead status.")
         st.altair_chart(_people_chart(frame, "Lead by", _LEAD_SOURCES), width="stretch")
     with cards[3].container(border=True, height=_CARD):
-        with st.container(horizontal=True, vertical_alignment="center"):
-            st.markdown("**Engineer workload**", help="Bar colours follow Lead status.", width="stretch")
-            if st.button("Assign", icon=":material/person_add:", type="tertiary", key="dash_assign"):
-                _assign_dialog()
-        st.altair_chart(_people_chart(frame, "Engineer", _ENGINEERS), width="stretch")
-        unassigned = int(((frame["Engineer"] == _NOT_ASSIGNED) & (frame["Status"] == "Preparing quote")).sum())
-        if unassigned:
-            st.caption(f":orange[:material/person_alert:] {unassigned} open inquir{'y' if unassigned == 1 else 'ies'} "
-                       "not assigned — click **Assign**.")
+        _assign_panel()
 
     table_height = _TABLE_CARD - 75
     cards = st.columns(3, gap="small")
