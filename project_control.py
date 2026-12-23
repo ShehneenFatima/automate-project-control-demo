@@ -635,9 +635,13 @@ def _priority(days) -> str:
 
 
 _LEAD_COLUMNS = {
-    "Received": st.column_config.DateColumn("Received", format="DD MMM YYYY"),
-    "Proposal due": st.column_config.DateColumn("Proposal due", format="DD MMM YYYY"),
-    "Submitted on": st.column_config.DateColumn("Submitted on", format="DD MMM YYYY"),
+    "Project": st.column_config.TextColumn("Project", width=140),
+    "Customer": st.column_config.TextColumn("Customer", width=110),
+    "Received": st.column_config.DateColumn("Received", format="DD MMM YYYY", width=90),
+    "Proposal due": st.column_config.DateColumn("Due", format="DD MMM YYYY", width=90),
+    "Submitted on": st.column_config.DateColumn("Submitted", format="DD MMM YYYY", width=90),
+    "Priority": st.column_config.TextColumn("Priority", width=105),
+    "Days waiting": st.column_config.NumberColumn("Waiting", format="%d days", width=80),
 }
 
 
@@ -689,13 +693,15 @@ def _status_donut(frame: pd.DataFrame):
     counts = frame["Status"].value_counts()
     total = int(counts.sum())
     data = pd.DataFrame({"Status": list(_LEAD_STATUS), "Inquiries": [int(counts.get(s, 0)) for s in _LEAD_STATUS]})
-    data["Label"] = [f"{s}  {n} ({n / total * 100:.0f}%)" for s, n in zip(data["Status"], data["Inquiries"])]
+    short = {"Preparing quote": "Preparing quote", "Quoted · awaiting PO": "Awaiting PO", "Won (PO received)": "Won",
+             "Lost": "Lost"}
+    data["Label"] = [f"{short[s]}  {n} ({n / total * 100:.0f}%)" for s, n in zip(data["Status"], data["Inquiries"])]
     pick = alt.selection_point(fields=["Status"], name="status")
-    arc = alt.Chart(data).mark_arc(innerRadius=62, outerRadius=100, stroke="white", strokeWidth=2).encode(
+    arc = alt.Chart(data).mark_arc(innerRadius=52, outerRadius=85, stroke="white", strokeWidth=2).encode(
         theta=alt.Theta("Inquiries:Q", stack=True),
         color=alt.Color("Label:N", sort=list(data["Label"]),
                         scale=alt.Scale(domain=list(data["Label"]), range=list(_LEAD_STATUS.values())),
-                        legend=alt.Legend(orient="right", labelLimit=260)),
+                        legend=alt.Legend(orient="right", labelLimit=160, rowPadding=8)),
         opacity=alt.condition(pick, alt.value(1), alt.value(0.35)),
         order=alt.Order("order:Q"),
         tooltip=[alt.Tooltip("Status:N"), alt.Tooltip("Inquiries:Q")],
@@ -724,7 +730,7 @@ def _monthly_chart(frame: pd.DataFrame):
     data = pd.DataFrame({"Month": [m.to_timestamp() for m in months], "Inquiries": [dated.count(m) for m in months]})
     bars = alt.Chart(data).mark_bar(cornerRadiusTopLeft=4, cornerRadiusTopRight=4, width={"band": 0.6},
                                     color=_BAR).encode(
-        x=alt.X("yearmonth(Month):O", title=None, axis=alt.Axis(labelAngle=0, format="%b %Y")),
+        x=alt.X("yearmonth(Month):O", title=None, axis=alt.Axis(labelAngle=0, format="%b")),
         y=alt.Y("Inquiries:Q", title=None, axis=alt.Axis(tickMinStep=1, format="d")),
         tooltip=[alt.Tooltip("yearmonth(Month):T", title="Month", format="%B %Y"), alt.Tooltip("Inquiries:Q")],
     )
@@ -756,14 +762,74 @@ def _customer_overview(frame: pd.DataFrame) -> pd.DataFrame:
     return pd.DataFrame(rows).sort_values(["Inquiries", "Won"], ascending=False)
 
 
+_DEMO_JOBS = [
+    ("Boiler PLC upgrade", "Automation / PLC-SCADA"), ("MCC panel replacement", "Electrical panels"),
+    ("SCADA retrofit", "Retrofit / upgrade"), ("Bus bar thermography", "Inspection & testing"),
+    ("Packing line automation", "Turnkey project (design, supply, install, commission)"),
+    ("VFD supply", "Supply only"), ("LT panel supply & install", "Supply & installation"),
+    ("Substation design", "Design & engineering"), ("Annual maintenance contract", "Maintenance / AMC"),
+    ("Compressor trip troubleshooting", "Service call / troubleshooting"), ("Energy audit", "Consultancy"),
+    ("PLC spare parts", "Spare parts"), ("Power factor correction panel", "Electrical panels"),
+    ("Water treatment automation", "Automation / PLC-SCADA"), ("Earthing system testing", "Inspection & testing"),
+]
+_DEMO_CUSTOMERS = ["PepsiCo Pakistan", "Nestlé Pakistan", "Lucky Cement", "Engro Fertilizers", "K-Electric",
+                   "Fauji Fertilizer Company (FFC)", "Interloop", "Honda Atlas Cars", "OGDCL", "Getz Pharma",
+                   "Unilever Pakistan", "Maple Leaf Cement", "Packages Limited", "Attock Refinery"]
+
+
+def _demo_leads() -> pd.DataFrame:
+    """Sample inquiries for presenting the dashboard. Built in memory only: never saved, and never shown on
+    Projects or the Project Tracker. Negative ids keep them apart from real projects."""
+    import random
+    rng = random.Random(2026)
+    today = date.today()
+    phase_1 = [_STAGE_TITLES[k] for k in ("architecture", "boq", "drawings", "cost_sheet", "margin")]
+    phase_2 = [_STAGE_TITLES[k] for k in _PHASE_2]
+    rows = []
+    for n in range(1, 33):
+        age = int(rng.triangular(0, 180, 20))  # more inquiries in recent months
+        received = date.fromordinal(today.toordinal() - age)
+        name, nature = rng.choice(_DEMO_JOBS)
+        roll = rng.random()
+        if age < 25 or (age < 45 and roll < 0.4):
+            status = "Preparing quote"
+        elif roll < 0.55:
+            status = "Quoted · awaiting PO"
+        elif roll < 0.85:
+            status = "Won (PO received)"
+        else:
+            status = "Lost"
+        due = date.fromordinal(received.toordinal() + rng.randint(10, 30))
+        submitted = date.fromordinal(received.toordinal() + rng.randint(7, 20)) if status != "Preparing quote" else None
+        stage = (rng.choice(phase_1) if status == "Preparing quote" else _STAGE_TITLES["po"]
+                 if status == "Quoted · awaiting PO" else rng.choice(phase_2) if status != "Lost" else _PO_LOST)
+        rows.append({
+            "id": -n, "Reference": f"INQ-{received:%y}-{200 + n}", "Project": name,
+            "Customer": rng.choice(_DEMO_CUSTOMERS), "Nature": nature, "Received": received,
+            "Via": rng.choice(["Email", "Email", "Phone", "Tender / portal", "Site visit"]), "Contact": "—",
+            "Status": status, "Stage": stage, "Health": rng.choices(_HEALTH_OPTIONS, [6, 2, 1])[0],
+            "Proposal due": due, "Days to due": (due - today).days if status == "Preparing quote" else None,
+            "Submitted on": submitted, "Follow-up by": "—",
+            "PO status": {"Won (PO received)": "Received", "Lost": "Lost"}.get(status, "Awaiting"),
+        })
+    return pd.DataFrame(rows)
+
+
 def _dashboard() -> None:
     st.caption(date.today().strftime("%A, %d %B %Y").upper())
-    st.title("Leads dashboard")
+    with st.container(horizontal=True, vertical_alignment="center"):
+        st.title("Leads dashboard")
+        demo = st.toggle("Demo data", value=True, key="dash_demo", width="content",
+                         help="Adds sample inquiries so the charts can be presented. They exist only on this "
+                              "page: they are never saved and never appear on Projects or the Project Tracker.")
     projects = _saved_projects()
-    if not projects:
-        st.info("No inquiries yet. Add one on the **Projects** page to see the dashboard.")
+    frames = [_leads_frame(projects)] if projects else []
+    if demo:
+        frames.append(_demo_leads())
+    if not frames:
+        st.info("No inquiries yet. Add one on the **Projects** page, or turn on **Demo data**.")
         return
-    frame = _dashboard_filters(_leads_frame(projects))
+    frame = _dashboard_filters(pd.concat(frames, ignore_index=True))
     if frame.empty:
         st.warning("No inquiries match these filters.")
         return

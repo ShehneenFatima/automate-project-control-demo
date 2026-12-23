@@ -5,5 +5,15 @@ backgroundColor = "#ffffff"
 secondaryBackgroundColor = "#f3f5fb"
 textColor = "#1c2333"
 
+# Dark navy sidebar
+[theme.sidebar]
+backgroundColor = "#0b1e3f"
+secondaryBackgroundColor = "#16305c"
+textColor = "#e8eef8"
+primaryColor = "#4da3ff"
+borderColor = "#2a4372"
+linkColor = "#8cc4ff"
+codeBackgroundColor = "#16305c"
+
 [server]
 headless = true

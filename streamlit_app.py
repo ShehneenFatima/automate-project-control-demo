@@ -139,7 +139,7 @@ if st.session_state.pop("new_login", False):
 
 # ---------- Workspace navigation ----------
 project_control.sync()  # save this session's changes and load the latest entries from the database
-st.logo(str(LOGO), size="large")
+st.logo(str(LOGO.with_name("automate_logo_sidebar.png")), size="large")
 with st.sidebar:
     st.caption("ProjectFlow")
     st.write(f"Logged in as **{st.session_state.user}**")
