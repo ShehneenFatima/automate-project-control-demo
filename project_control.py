@@ -75,6 +75,9 @@ _INQUIRY_NATURE = [
     "Consultancy",
     "Spare parts",
 ]
+# Who brings in leads, and the engineers Sir can assign an inquiry to. Other names can be typed in.
+_LEAD_SOURCES = ["Daud Muneer", "Aqsa Naz", "Munawar", "Azeem"]
+_ENGINEERS = ["Shehneen Fatima", "Zamna Rehman", "Sir Azeem", "Sir Munawar", "Mam Aqsa Naz"]
 _COMMENT_FIELDS = [
     ("project", "Project"),
     ("customer", "Customer"),
@@ -306,6 +309,8 @@ def _add_project_row() -> None:
             "project": "",
             "customer": "",
             "nature": "",
+            "lead_by": "",
+            "assigned_to": "",
             "stage": _PROJECT_STAGES[0],
             "progress": 0,
             "target_delivery": date.today(),
@@ -316,7 +321,7 @@ def _add_project_row() -> None:
     )
 
 
-_ROW_FIELDS = ["project", "customer", "nature", "stage", "progress", "target_delivery", "health"]
+_ROW_FIELDS = ["project", "customer", "nature", "lead_by", "assigned_to", "stage", "progress", "target_delivery", "health"]
 
 
 def _editing() -> set:
@@ -351,6 +356,8 @@ def _draft_values(project_id: int) -> dict:
         "project": str(get("project") or "").strip(),
         "customer": str(get("customer") or "").strip(),
         "nature": str(get("nature") or "").strip(),
+        "lead_by": str(get("lead_by") or "").strip(),
+        "assigned_to": str(get("assigned_to") or "").strip(),
         "stage": str(get("stage") or "").strip(),
         "progress": get("progress"),
         "target_delivery": get("target_delivery"),
@@ -368,8 +375,11 @@ def _save_project_row(project_id: int) -> None:
     if missing:
         st.session_state.projectflow_error = "Enter the " + ", ".join(missing) + " before saving."
         return
+    newly_assigned = draft["assigned_to"] and draft["assigned_to"] != row.get("assigned_to", "")
     row.update(draft)
     row["saved"] = True
+    if newly_assigned:
+        _log(f"Assigned · {row['project']} → {draft['assigned_to']}")
     _clear_row_widgets(project_id)
     _editing().discard(project_id)
     st.session_state.projectflow_notice = f"{row['project']} saved."
@@ -402,7 +412,7 @@ def _with_current(options: list, current) -> list:
     return options if current in options or current in (None, "") else [*options, current]
 
 
-_ROW_WIDTHS = [2.3, 2.1, 2.1, 2.0, 0.9, 1.4, 1.5, 2.2]
+_ROW_WIDTHS = [1.9, 1.7, 1.7, 1.3, 1.5, 1.6, 0.9, 1.3, 1.3, 2.4]
 _HEALTH_BADGES = {"On track": "green", "Needs attention": "orange", "At risk": "red"}
 
 
@@ -413,7 +423,8 @@ def _merged_options(base: list[str], extra) -> list[str]:
 
 def _stored_values(row: dict) -> dict:
     stored = {k: row[k] for k in ("project", "customer", "stage", "progress", "health")}
-    stored["nature"] = row.get("nature", "")
+    for field in ("nature", "lead_by", "assigned_to"):
+        stored[field] = row.get(field, "")
     stored["target_delivery"] = _delivery_date(row["target_delivery"])
     stored["comments"] = row.get("comments", {})
     return stored
@@ -456,11 +467,16 @@ def _project_view_row(row: dict) -> None:
     cols[0].markdown(f"**{row['project']}**")
     cols[1].write(row["customer"])
     cols[2].write(row.get("nature") or "—")
-    cols[3].write(row["stage"])
-    cols[4].write(f"{row['progress']}%")
-    cols[5].write(_delivery_date(row["target_delivery"]).strftime("%d %b %Y"))
-    cols[6].markdown(f":{_HEALTH_BADGES.get(row['health'], 'gray')}-badge[{row['health']}]")
-    with cols[7].container(horizontal=True, gap="small"):
+    cols[3].write(row.get("lead_by") or "—")
+    if row.get("assigned_to"):
+        cols[4].markdown(f":blue-badge[:material/engineering: {row['assigned_to']}]")
+    else:
+        cols[4].markdown(":orange-badge[Not assigned]")
+    cols[5].write(row["stage"])
+    cols[6].write(f"{row['progress']}%")
+    cols[7].write(_delivery_date(row["target_delivery"]).strftime("%d %b %Y"))
+    cols[8].markdown(f":{_HEALTH_BADGES.get(row['health'], 'gray')}-badge[{row['health']}]")
+    with cols[9].container(horizontal=True, gap="small"):
         _comments_popover(row, editing=False)
         st.button("", icon=":material/edit:", key=f"project_{pid}_edit", help="Edit this project",
                   on_click=_start_edit, args=(pid,))
@@ -468,7 +484,8 @@ def _project_view_row(row: dict) -> None:
                   on_click=_delete_project, args=(pid,))
 
 
-def _project_edit_row(row: dict, project_names: list, customers: list, natures: list, stages: list) -> None:
+def _project_edit_row(row: dict, project_names: list, customers: list, natures: list, stages: list,
+                      senders: list, engineers: list) -> None:
     pid = row["id"]
     cols = st.columns(_ROW_WIDTHS, vertical_alignment="center")
     common = {"label_visibility": "collapsed"}
@@ -481,16 +498,18 @@ def _project_edit_row(row: dict, project_names: list, customers: list, natures: 
     choice(cols[0], "Project", project_names, row["project"], "Select or type a project", "project")
     choice(cols[1], "Customer", customers, row["customer"], "Select or type a customer", "customer")
     choice(cols[2], "Nature of inquiry", natures, row.get("nature", ""), "Select or type", "nature")
-    choice(cols[3], "Stage", stages, row["stage"], "Select or type a stage", "stage")
+    choice(cols[3], "Lead by", senders, row.get("lead_by", ""), "Who sent it", "lead_by")
+    choice(cols[4], "Assigned engineer", engineers, row.get("assigned_to", ""), "Assign", "assigned_to")
+    choice(cols[5], "Stage", stages, row["stage"], "Select or type a stage", "stage")
     progress_options = sorted(_with_current(_PROGRESS_OPTIONS, row["progress"]))
-    cols[4].selectbox("Progress", progress_options, index=progress_options.index(row["progress"]),
+    cols[6].selectbox("Progress", progress_options, index=progress_options.index(row["progress"]),
                       format_func=lambda v: f"{v}%", key=_field_key(pid, "progress"), **common)
-    cols[5].date_input("Target delivery", _delivery_date(row["target_delivery"]), format="DD/MM/YYYY",
+    cols[7].date_input("Target delivery", _delivery_date(row["target_delivery"]), format="DD/MM/YYYY",
                        key=_field_key(pid, "target_delivery"), **common)
-    cols[6].selectbox("Health", _HEALTH_OPTIONS,
+    cols[8].selectbox("Health", _HEALTH_OPTIONS,
                       index=_HEALTH_OPTIONS.index(row["health"]) if row["health"] in _HEALTH_OPTIONS else 0,
                       key=_field_key(pid, "health"), **common)
-    with cols[7].container(horizontal=True, gap="small"):
+    with cols[9].container(horizontal=True, gap="small"):
         _comments_popover(row, editing=True)
         dirty = not row["saved"] or _draft_values(pid) != _stored_values(row)
         st.button("", icon=":material/save:", key=f"project_{pid}_save",
@@ -511,9 +530,12 @@ def _project_editor_rows() -> None:
     customers = _merged_options(sorted(_PAKISTAN_CLIENTS), {r["customer"] for r in saved})
     natures = _merged_options(_INQUIRY_NATURE, {r.get("nature", "") for r in saved})
     stages = _merged_options(_PROJECT_STAGES, {r["stage"] for r in saved})
+    senders = _merged_options(_LEAD_SOURCES, {r.get("lead_by", "") for r in saved})
+    engineers = _merged_options(_ENGINEERS, {r.get("assigned_to", "") for r in saved})
 
     header = st.columns(_ROW_WIDTHS, vertical_alignment="bottom")
-    labels = ["Project", "Customer", "Nature of inquiry", "Stage", "Progress", "Target delivery", "Health", ""]
+    labels = ["Project", "Customer", "Nature of inquiry", "Lead by", "Engineer", "Stage", "Progress",
+              "Target delivery", "Health", ""]
     for col, label in zip(header, labels):
         col.markdown(f"**{label}**")
 
@@ -524,7 +546,7 @@ def _project_editor_rows() -> None:
     editing = _editing()
     for row in projects:
         if not row["saved"] or row["id"] in editing:
-            _project_edit_row(row, project_names, customers, natures, stages)
+            _project_edit_row(row, project_names, customers, natures, stages, senders, engineers)
         else:
             _project_view_row(row)
 
@@ -581,6 +603,9 @@ def _lead_status(project_id: int) -> str:
     return "Quoted · awaiting PO" if _submitted(project_id) else "Preparing quote"
 
 
+_NOT_ASSIGNED = "Not assigned"
+
+
 def _leads_frame(projects: list[dict]) -> pd.DataFrame:
     rows = []
     today = date.today()
@@ -593,6 +618,7 @@ def _leads_frame(projects: list[dict]) -> pd.DataFrame:
         rows.append({
             "id": pid, "Reference": inquiry.get("reference") or "—", "Project": p["project"],
             "Customer": p["customer"], "Nature": p.get("nature") or "—",
+            "Lead by": p.get("lead_by") or "—", "Engineer": p.get("assigned_to") or _NOT_ASSIGNED,
             "Received": inquiry.get("date"), "Via": inquiry.get("channel") or "—",
             "Contact": inquiry.get("source") or "—", "Status": status, "Stage": p["stage"],
             "Health": p["health"], "Proposal due": due,
@@ -609,16 +635,25 @@ def _dashboard_filters(frame: pd.DataFrame) -> pd.DataFrame:
         # The same lists as the Projects page: every known client / nature, plus any typed in by users.
         customer_options = _merged_options(sorted(_PAKISTAN_CLIENTS), set(frame["Customer"]))
         nature_options = _merged_options(_INQUIRY_NATURE, set(frame["Nature"]) - {"—"})
+        sender_options = _merged_options(_LEAD_SOURCES, set(frame["Lead by"]) - {"—"})
+        engineer_options = [*_merged_options(_ENGINEERS, set(frame["Engineer"]) - {_NOT_ASSIGNED}), _NOT_ASSIGNED]
         customers = st.multiselect("Customer", customer_options, placeholder="All customers",
-                                   key="dash_customer", width=320)
+                                   key="dash_customer", width=260)
         natures = st.multiselect("Nature of inquiry", nature_options, placeholder="All types",
-                                 key="dash_nature", width=320)
+                                 key="dash_nature", width=260)
+        senders = st.multiselect("Lead by", sender_options, placeholder="Everyone", key="dash_lead_by", width=220)
+        engineers = st.multiselect("Assigned engineer", engineer_options, placeholder="All engineers",
+                                   key="dash_engineer", width=220)
         health = st.pills("Health", _HEALTH_OPTIONS, selection_mode="multi", key="dash_health",
                           format_func=lambda h: _HEALTH_LABEL.get(h, h))
     if customers:
         frame = frame[frame["Customer"].isin(customers)]
     if natures:
         frame = frame[frame["Nature"].isin(natures)]
+    if senders:
+        frame = frame[frame["Lead by"].isin(senders)]
+    if engineers:
+        frame = frame[frame["Engineer"].isin(engineers)]
     if health:
         frame = frame[frame["Health"].isin(health)]
     return frame
@@ -653,7 +688,7 @@ def _lead_list(title: str, ids: list) -> None:
         st.caption("No inquiries here right now.")
         return
     shown = frame[frame["id"].isin(ids)]
-    st.dataframe(shown[["Reference", "Project", "Customer", "Nature", "Received", "Status", "Stage",
+    st.dataframe(shown[["Reference", "Project", "Customer", "Lead by", "Engineer", "Received", "Status", "Stage",
                         "Proposal due"]], hide_index=True, width="stretch", column_config=_LEAD_COLUMNS)
 
 
@@ -738,6 +773,29 @@ def _monthly_chart(frame: pd.DataFrame):
     return _style((bars + labels).properties(height=230))
 
 
+def _people_chart(frame: pd.DataFrame, field: str, base: list):
+    """Inquiries per person, split by lead status (same colours as the Lead status donut)."""
+    people = _merged_options(base, set(frame[field]) - {"—", _NOT_ASSIGNED})
+    if field == "Engineer" and (frame[field] == _NOT_ASSIGNED).any():
+        people.append(_NOT_ASSIGNED)
+    counts = frame.groupby([field, "Status"]).size()
+    data = pd.DataFrame([{"Person": person, "Status": status, "Inquiries": int(counts.get((person, status), 0))}
+                         for person in people for status in _LEAD_STATUS])
+    data["order"] = data["Status"].map(list(_LEAD_STATUS).index)
+    totals = data.groupby("Person", as_index=False)["Inquiries"].sum()
+    bars = alt.Chart(data).mark_bar(height=18, stroke="white", strokeWidth=2).encode(
+        y=alt.Y("Person:N", sort=people, title=None, axis=alt.Axis(labelLimit=160)),
+        x=alt.X("sum(Inquiries):Q", title=None, axis=alt.Axis(tickMinStep=1, format="d")),
+        color=alt.Color("Status:N", scale=alt.Scale(domain=list(_LEAD_STATUS), range=list(_LEAD_STATUS.values())),
+                        legend=alt.Legend(orient="top", labelLimit=200)),
+        order=alt.Order("order:Q"),
+        tooltip=[alt.Tooltip("Person:N", title=field), alt.Tooltip("Status:N"), alt.Tooltip("Inquiries:Q")],
+    )
+    labels = alt.Chart(totals).mark_text(align="left", dx=6, color=_INK_2, fontSize=12).encode(
+        y=alt.Y("Person:N", sort=people), x="Inquiries:Q", text="Inquiries:Q")
+    return _style((bars + labels).properties(height=alt.Step(34)))
+
+
 def _selected(event, name: str, field: str) -> str | None:
     try:
         points = event.selection[name]
@@ -806,6 +864,8 @@ def _demo_leads() -> pd.DataFrame:
         rows.append({
             "id": -n, "Reference": f"INQ-{received:%y}-{200 + n}", "Project": name,
             "Customer": rng.choice(_DEMO_CUSTOMERS), "Nature": nature, "Received": received,
+            "Lead by": rng.choices(_LEAD_SOURCES, [4, 3, 2, 2])[0],
+            "Engineer": _NOT_ASSIGNED if status == "Preparing quote" and age < 4 else rng.choice(_ENGINEERS),
             "Via": rng.choice(["Email", "Email", "Phone", "Tender / portal", "Site visit"]), "Contact": "—",
             "Status": status, "Stage": stage, "Health": rng.choices(_HEALTH_OPTIONS, [6, 2, 1])[0],
             "Proposal due": due, "Days to due": (due - today).days if status == "Preparing quote" else None,
@@ -849,6 +909,18 @@ def _dashboard() -> None:
         st.altair_chart(_monthly_chart(frame), width="stretch")
         if frame["Received"].map(lambda d: not d or pd.isna(d)).any():
             st.caption("Inquiries without a received date are not counted here.")
+
+    left, right = st.columns(2, border=True)
+    with left:
+        st.markdown("**Leads by sender**")
+        st.altair_chart(_people_chart(frame, "Lead by", _LEAD_SOURCES), width="stretch")
+    with right:
+        st.markdown("**Engineer workload**")
+        st.altair_chart(_people_chart(frame, "Engineer", _ENGINEERS), width="stretch")
+        unassigned = int(((frame["Engineer"] == _NOT_ASSIGNED) & (frame["Status"] == "Preparing quote")).sum())
+        if unassigned:
+            st.caption(f":orange[:material/person_alert:] {unassigned} open inquir{'y' if unassigned == 1 else 'ies'} "
+                       "not assigned yet. Assign an engineer on the **Projects** page.")
 
     left, middle, right = st.columns(3, border=True)
     with left:
