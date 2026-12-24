@@ -864,9 +864,9 @@ def _assign_panel() -> None:
     projects = _saved_projects()
     unassigned = sum(not r.get("assigned_to") for r in projects)
     with st.container(horizontal=True, vertical_alignment="center"):
-        st.markdown("**Assign engineer**", width="stretch")
+        st.markdown("**Engineer allocation**", width="stretch")
         if unassigned:
-            st.markdown(f":orange-badge[{unassigned} not assigned]", width="content")
+            st.markdown(f":orange-badge[{unassigned} pending allocation]", width="content")
     if not projects:
         st.caption("No saved projects yet. Sample (demo) inquiries can't be assigned — add real ones on **Projects**.")
         return
