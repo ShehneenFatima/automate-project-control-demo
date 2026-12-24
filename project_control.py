@@ -864,7 +864,7 @@ def _assign_panel() -> None:
     projects = _saved_projects()
     unassigned = sum(not r.get("assigned_to") for r in projects)
     with st.container(horizontal=True, vertical_alignment="center"):
-        st.markdown("**Engineer allocation**", width="stretch")
+        st.markdown("**Resource Allocation**", width="stretch")
         if unassigned:
             st.markdown(f":orange-badge[{unassigned} pending allocation]", width="content")
     if not projects:
