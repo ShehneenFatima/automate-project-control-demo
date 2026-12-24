@@ -76,8 +76,8 @@ _INQUIRY_NATURE = [
     "Spare parts",
 ]
 # Who brings in leads, and the engineers Sir can assign an inquiry to. Other names can be typed in.
-_LEAD_SOURCES = ["Daud Muneer", "Aqsa Naz", "Munawar", "Azeem"]
-_ENGINEERS = ["Shehneen Fatima", "Zamna Rehman", "Sir Azeem", "Sir Munawar", "Mam Aqsa Naz"]
+_LEAD_SOURCES = ["Daud Muneer", "Aqsa Niaz", "Munawar", "Azeem"]
+_ENGINEERS = ["Shehneen Fatima", "Zamna Rehman", "Sir Azeem", "Sir Munawar", "Mam Aqsa Niaz"]
 # Why a proposal or PO was late, and why a PO was not awarded.
 _NONE = "—"
 _DELAY_REASONS = ["Internal approval", "Sourcing / vendor quotations", "Budget approval", "Technical issues / clarifications",
@@ -180,6 +180,21 @@ def _load() -> None:
     st.session_state.projectflow_snapshot = _record_rows(data)
     _merge_old_boq_approval(data)  # saved on the next sync
     _two_phase_layout(data)
+    _rename_people(data)  # saved on the next sync
+
+
+_RENAMED_PEOPLE = {"Aqsa Naz": "Aqsa Niaz", "Mam Aqsa Naz": "Mam Aqsa Niaz"}
+
+
+def _rename_people(data: dict) -> None:
+    """Names corrected after they were first used: fix them in saved projects and assignment history."""
+    for row in data["projects"]:
+        for field in ("lead_by", "assigned_to"):
+            if row.get(field) in _RENAMED_PEOPLE:
+                row[field] = _RENAMED_PEOPLE[row[field]]
+        for entry in row.get("assignments") or []:
+            if entry.get("engineer") in _RENAMED_PEOPLE:
+                entry["engineer"] = _RENAMED_PEOPLE[entry["engineer"]]
 
 
 def _two_phase_layout(data: dict) -> None:
