@@ -97,9 +97,10 @@ _COMMENT_FIELDS = [
     ("nature", "Nature of inquiry"),
     ("stage", "Stage"),
     ("progress", "Progress"),
-    ("target_delivery", "Target delivery"),
+    ("bid_due", "Bid due date"),
     ("health", "Health"),
 ]
+_COMMENT_LABELS = {**dict(_COMMENT_FIELDS), "target_delivery": "Target delivery"}  # older comments
 _PROGRESS_OPTIONS = list(range(0, 101, 5))
 
 def _data() -> dict:
@@ -361,6 +362,11 @@ def _delivery_date(value: date | str) -> date:
     return datetime.strptime(value, "%d %b %Y").date()
 
 
+def _bid_due(project_id: int) -> date | None:
+    """Deadline to submit our proposal / bid: kept on the inquiry stage."""
+    return _lifecycle(project_id).get("inquiry", {}).get("due_date")
+
+
 def _next_project_id() -> int:
     return max((row["id"] for row in _data()["projects"]), default=0) + 1
 
@@ -388,7 +394,7 @@ def _add_project_row() -> None:
     )
 
 
-_ROW_FIELDS = ["project", "customer", "nature", "lead_by", "assigned_to", "stage", "progress", "target_delivery", "health"]
+_ROW_FIELDS = ["project", "customer", "nature", "lead_by", "assigned_to", "stage", "progress", "bid_due", "health"]
 
 
 def _editing() -> set:
@@ -428,7 +434,7 @@ def _draft_values(project_id: int) -> dict:
         "assigned_to": str(get("assigned_to") or "").strip(),
         "stage": str(get("stage") or "").strip(),
         "progress": get("progress"),
-        "target_delivery": get("target_delivery"),
+        "bid_due": get("bid_due"),
         "health": get("health"),
         "comments": {field: text for field, text in comments.items() if text},
     }
@@ -444,6 +450,7 @@ def _save_project_row(project_id: int) -> None:
         st.session_state.projectflow_error = "Enter the " + ", ".join(missing) + " before saving."
         return
     engineer = draft.pop("assigned_to")
+    _stage(project_id, "inquiry")["due_date"] = draft.pop("bid_due")
     row.update(draft)
     row["saved"] = True
     _assign(row, engineer)
@@ -563,7 +570,7 @@ def _stored_values(row: dict) -> dict:
     stored = {k: row[k] for k in ("project", "customer", "stage", "progress", "health")}
     for field in ("nature", "lead_by", "assigned_to"):
         stored[field] = row.get(field, "")
-    stored["target_delivery"] = _delivery_date(row["target_delivery"])
+    stored["bid_due"] = _bid_due(row["id"])
     stored["comments"] = row.get("comments", {})
     return stored
 
@@ -571,7 +578,7 @@ def _stored_values(row: dict) -> dict:
 def _comments_popover(row: dict, editing: bool) -> None:
     pid = row["id"]
     saved_comments = row.get("comments", {})
-    labels = dict(_COMMENT_FIELDS)
+    labels = _COMMENT_LABELS
     with st.popover(
         str(len(saved_comments)) if saved_comments else "",
         icon=":material/comment:",
@@ -631,7 +638,13 @@ def _project_view_row(row: dict) -> None:
         cols[4].markdown(":orange-badge[Not assigned]")
     cols[5].write(row["stage"])
     cols[6].write(f"{row['progress']}%")
-    cols[7].write(_delivery_date(row["target_delivery"]).strftime("%d %b %Y"))
+    due = _bid_due(pid)
+    if due is None:
+        cols[7].write("—")
+    elif due < date.today() and _lead_status(pid) == "Preparing quote":
+        cols[7].markdown(f":red[{due:%d %b %Y}]", help="Past the bid due date and not submitted yet")
+    else:
+        cols[7].write(due.strftime("%d %b %Y"))
     cols[8].markdown(f":{_HEALTH_BADGES.get(row['health'], 'gray')}-badge[{row['health']}]")
     with cols[9].container(horizontal=True, gap="small"):
         _comments_popover(row, editing=False)
@@ -662,8 +675,8 @@ def _project_edit_row(row: dict, project_names: list, customers: list, natures: 
     progress_options = sorted(_with_current(_PROGRESS_OPTIONS, row["progress"]))
     cols[6].selectbox("Progress", progress_options, index=progress_options.index(row["progress"]),
                       format_func=lambda v: f"{v}%", key=_field_key(pid, "progress"), **common)
-    cols[7].date_input("Target delivery", _delivery_date(row["target_delivery"]), format="DD/MM/YYYY",
-                       key=_field_key(pid, "target_delivery"), **common)
+    cols[7].date_input("Bid due date", _bid_due(pid), format="DD/MM/YYYY", key=_field_key(pid, "bid_due"),
+                       help="Deadline to submit our proposal / bid to the customer", **common)
     cols[8].selectbox("Health", _HEALTH_OPTIONS,
                       index=_HEALTH_OPTIONS.index(row["health"]) if row["health"] in _HEALTH_OPTIONS else 0,
                       key=_field_key(pid, "health"), **common)
@@ -695,7 +708,7 @@ def _project_editor_rows() -> None:
 
     header = st.columns(_ROW_WIDTHS, vertical_alignment="bottom")
     labels = ["Project", "Customer", "Nature of inquiry", "Lead by", "Engineer", "Stage", "Progress",
-              "Target delivery", "Health", ""]
+              "Bid due date", "Health", ""]
     for col, label in zip(header, labels):
         col.markdown(f"**{label}**")
 
@@ -712,8 +725,8 @@ def _project_editor_rows() -> None:
 
 
 def _comment_summary(comments: dict) -> str:
-    labels = dict(_COMMENT_FIELDS)
-    return " · ".join(f"{labels[field]}: {text}" for field, text in comments.items() if text)
+    labels = _COMMENT_LABELS
+    return " · ".join(f"{labels.get(field, field)}: {text}" for field, text in comments.items() if text)
 
 
 def _pending_approvals() -> list[dict]:
@@ -1300,8 +1313,8 @@ def _dashboard() -> None:
     with due_tab:
         due = frame[frame["Status"] == "Preparing quote"].dropna(subset=["Days to due"]).sort_values("Days to due")
         if due.empty:
-            st.caption("No open inquiry has a due date. Set **Proposal due by** on the inquiry stage in the "
-                       "**Project Tracker**.")
+            st.caption("No open inquiry has a bid due date. Set it in the **Bid due date** column on the "
+                       "**Leads** page.")
         else:
             due = due.assign(Priority=due["Days to due"].map(_priority))
             st.dataframe(due[["Project", "Proposal due", "Priority"]], height=table_height - 10,
@@ -1602,7 +1615,7 @@ _LIFECYCLE = [
         ("email", "Contact email", "text"),
         ("channel", "Received via", "select", ["Email", "Phone", "Site visit", "Tender / portal", "Other"]),
         ("reference", "Inquiry reference", "text"),
-        ("due_date", "Proposal due by", "date"),
+        ("due_date", "Bid due date (proposal deadline)", "date"),
         ("bid_decision", "Bid decision", "select", _BID_DECISIONS),
         ("no_bid_reason", "If no bid: reason", "select", [_NONE, *_NO_BID_REASONS]),
         ("no_bid_note", "No-bid details (e.g. tender terms we can't meet)", "textarea"),
