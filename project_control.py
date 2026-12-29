@@ -555,7 +555,7 @@ def _documents_dialog(pid: int) -> None:
     row = next((r for r in _data()["projects"] if r["id"] == pid), None)
     if row is None:
         return
-    st.markdown(f"**{row['project']}** · {row['customer']}")
+    st.markdown(f"**{row['project'] or 'New lead'}** · {row['customer'] or 'customer not chosen yet'}")
     st.caption("Tender / RFQ documents, client specifications, drawings, emails: anything that came with the lead.")
     _files_panel(row.setdefault("documents", []), f"project_{pid}_docs")
 
@@ -620,6 +620,7 @@ def _project_edit_row(row: dict, project_names: list, customers: list, natures: 
                       key=_field_key(pid, "health"), **common)
     with cols[9].container(horizontal=True, gap="small"):
         _comments_popover(row, editing=True)
+        _documents_button(row)
         dirty = not row["saved"] or _draft_values(pid) != _stored_values(row)
         st.button("", icon=":material/save:", key=f"project_{pid}_save",
                   help="Save changes" if dirty else "No unsaved changes",
@@ -649,7 +650,7 @@ def _project_editor_rows() -> None:
         col.markdown(f"**{label}**")
 
     if not projects:
-        st.info("No projects yet. Use **Add new project** to create one.")
+        st.info("No leads yet. Use **Add new lead** to create one.")
         return
 
     editing = _editing()
@@ -929,7 +930,7 @@ def _assign_panel() -> None:
         if unassigned:
             st.markdown(f":orange-badge[{unassigned} pending allocation]", width="content")
     if not projects:
-        st.caption("No saved projects yet. Sample (demo) inquiries can't be assigned — add real ones on **Projects**.")
+        st.caption("No saved projects yet. Sample (demo) inquiries can't be assigned — add real ones on **Leads**.")
         return
     # Unassigned first, newest first within each group.
     projects = sorted(projects, key=lambda r: (bool(r.get("assigned_to")), -r["id"]))
@@ -1186,7 +1187,7 @@ def _dashboard() -> None:
     if demo:
         frames.append(_demo_leads())
     if not frames:
-        st.info("No inquiries yet. Add one on the **Projects** page, or turn on **Demo data**.")
+        st.info("No inquiries yet. Add one on the **Leads** page, or turn on **Demo data**.")
         return
     everything = pd.concat(frames, ignore_index=True)
     margin_clients = _margin_clients(everything)
@@ -1286,19 +1287,20 @@ def _dashboard() -> None:
 def _projects() -> None:
     title_col, action_col = st.columns([5, 1], vertical_alignment="center")
     with title_col:
-        st.title("Projects")
+        st.title("Leads")
     with action_col:
         with st.container(horizontal_alignment="right"):
             st.button(
-                "Add new project",
+                "Add new lead",
                 type="primary",
                 icon=":material/add:",
                 key="add_project_row",
                 on_click=_add_project_row,
             )
-    st.write("Track customer orders, project stage, accountable owners, and delivery health.")
+    st.write("Every inquiry and tender from first contact to delivery: who sent it, the assigned engineer, "
+             "stage and health. Upload tender documents with the 📂 button.")
     _project_editor_rows()
-    st.caption("Click the edit button to change a project. In edit mode, pick from each dropdown or type a new "
+    st.caption("Click the edit button to change a lead. In edit mode, pick from each dropdown or type a new "
                "value, add comments with the comment button, then click save.")
 
 
@@ -1476,7 +1478,7 @@ def _select_project(key: str) -> dict | None:
     """Project selector shared by the project workspace pages (remembers the last choice)."""
     projects = _saved_projects()
     if not projects:
-        st.info("No saved projects yet. Add and save a project on the **Projects** page first.")
+        st.info("No saved projects yet. Add and save a lead on the **Leads** page first.")
         return None
     by_id = {row["id"]: row for row in projects}
     ids = list(by_id)
@@ -2873,7 +2875,7 @@ def render(view: str) -> None:
         st.error(error)
     if view == "Dashboard":
         _dashboard()
-    elif view == "Projects":
+    elif view in ("Leads", "Projects"):
         _projects()
     elif view in ("Project Tracker", "Inquiry tracker"):
         _tracker()

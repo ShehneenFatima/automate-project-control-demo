@@ -149,7 +149,7 @@ with st.sidebar:
         "Workspace",
         [
             "Dashboard",
-            "Projects",
+            "Leads",
             "Project Tracker",
             "Design & reviews",
             "BOQ",
