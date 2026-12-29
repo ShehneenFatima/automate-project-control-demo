@@ -478,6 +478,9 @@ def _delete_project(project_id: int) -> None:
     if row is None:
         return
     projects.remove(row)
+    for file in row.get("documents") or []:
+        if file.get("id"):
+            db.delete_attachment(file["id"])
     data = _data()
     data["lifecycle"].pop(project_id, None)
     data["design_items"] = [i for i in data["design_items"] if i["project_id"] != project_id]
@@ -498,7 +501,7 @@ def _with_current(options: list, current) -> list:
     return options if current in options or current in (None, "") else [*options, current]
 
 
-_ROW_WIDTHS = [1.9, 1.7, 1.7, 1.3, 1.5, 1.6, 0.9, 1.3, 1.3, 2.4]
+_ROW_WIDTHS = [1.9, 1.6, 1.6, 1.2, 1.5, 1.6, 0.9, 1.3, 1.2, 2.9]
 _HEALTH_BADGES = {"On track": "green", "Needs attention": "orange", "At risk": "red"}
 
 
@@ -547,6 +550,24 @@ def _comments_popover(row: dict, editing: bool) -> None:
         st.caption("Click save on the row to keep comments.")
 
 
+@st.dialog("Project documents", width="large")
+def _documents_dialog(pid: int) -> None:
+    row = next((r for r in _data()["projects"] if r["id"] == pid), None)
+    if row is None:
+        return
+    st.markdown(f"**{row['project']}** · {row['customer']}")
+    st.caption("Tender / RFQ documents, client specifications, drawings, emails: anything that came with the lead.")
+    _files_panel(row.setdefault("documents", []), f"project_{pid}_docs")
+
+
+def _documents_button(row: dict) -> None:
+    count = len(row.get("documents") or [])
+    if st.button(str(count) if count else "", icon=":material/folder_open:", key=f"project_{row['id']}_docs",
+                 help=f"Documents ({count}) · tender files, specs, drawings" if count else
+                 "Upload documents · tender files, specs, drawings"):
+        _documents_dialog(row["id"])
+
+
 def _project_view_row(row: dict) -> None:
     pid = row["id"]
     cols = st.columns(_ROW_WIDTHS, vertical_alignment="center")
@@ -565,6 +586,7 @@ def _project_view_row(row: dict) -> None:
     cols[8].markdown(f":{_HEALTH_BADGES.get(row['health'], 'gray')}-badge[{row['health']}]")
     with cols[9].container(horizontal=True, gap="small"):
         _comments_popover(row, editing=False)
+        _documents_button(row)
         st.button("", icon=":material/edit:", key=f"project_{pid}_edit", help="Edit this project",
                   on_click=_start_edit, args=(pid,))
         st.button("", icon=":material/delete:", key=f"project_{pid}_delete", help="Delete this project",
