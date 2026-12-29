@@ -168,9 +168,48 @@ def _save_changes() -> None:
     st.session_state.projectflow_snapshot = rows
 
 
+_CLEANUP_MARK = ("meta", "test_data_cleared_2026_12")
+
+
+def _clear_test_data(rows: list) -> list:
+    """Once, before real data entry: keep only PepsiCo projects and their records; delete the rest.
+
+    A marker row in the database makes sure this never runs again, so real entries are never touched.
+    """
+    if any((collection, key) == _CLEANUP_MARK for collection, key, _ in rows):
+        return rows
+    parsed = [(collection, key, json.loads(text)) for collection, key, text in rows]
+    keep_ids = {str(value["id"]) for collection, _, value in parsed
+                if collection == "projects" and "pepsi" in str(value.get("customer", "")).lower()}
+
+    def keep(collection: str, key: str, value) -> bool:
+        if collection == "projects":
+            return key in keep_ids
+        if collection == "lifecycle":
+            return key in keep_ids
+        if collection in ("design_items", "boq", "expenses", "deliveries"):
+            return str(value.get("project_id")) in keep_ids
+        return collection not in _LIST_COLLECTIONS  # old test entries: procurement, findings, activity log…
+
+    kept, removed, files = [], set(), []
+    for (collection, key, text), (_, _, value) in zip(rows, parsed):
+        if keep(collection, key, value):
+            kept.append((collection, key, text))
+        else:
+            removed.add((collection, key))
+            files.extend(a["id"] for a in _iter_attachments(value) if a.get("id"))
+    db.save_rows({_CLEANUP_MARK: json.dumps({"date": date.today().isoformat(), "kept": sorted(keep_ids)})}, removed)
+    for attachment_id in files:  # free the space their uploaded files used
+        try:
+            db.delete_attachment(attachment_id)
+        except Exception:
+            pass
+    return kept
+
+
 def _load() -> None:
     data = deepcopy(_INITIAL_DATA)
-    for collection, key, text in db.load_rows():
+    for collection, key, text in _clear_test_data(db.load_rows()):
         value = _from_json(json.loads(text))
         if collection == "lifecycle":
             data["lifecycle"][int(key)] = value
