@@ -565,7 +565,7 @@ def _with_current(options: list, current) -> list:
     return options if current in options or current in (None, "") else [*options, current]
 
 
-_ROW_WIDTHS = [1.75, 1.5, 1.6, 1.1, 1.4, 1.5, 0.95, 1.2, 1.2, 1.1, 2.75]
+_ROW_WIDTHS = [1.75, 1.5, 1.55, 1.1, 1.35, 1.45, 0.95, 1.2, 1.2, 1.0, 3.1]
 _HEALTH_BADGES = {"On track": "green", "Needs attention": "orange", "At risk": "red", "Closed": "gray"}
 
 
@@ -782,9 +782,18 @@ def _style(chart):
     )
 
 
+def _past_submission(stage: str) -> bool:
+    """A lead stage after proposal submission (Awaiting PO onward): the proposal has gone to the customer."""
+    if stage not in _PROJECT_STAGES or stage in (_NO_BID,):
+        return False
+    return _PROJECT_STAGES.index(stage) > _PROJECT_STAGES.index(_STAGE_TITLES["submission"])
+
+
 def _submitted(project_id: int) -> bool:
     record = _lifecycle(project_id).get("submission", {})
-    return record.get("status") in _CLOSED or bool(record.get("date")) or bool(_quoted_cost(project_id))
+    row = next((r for r in _data()["projects"] if r["id"] == project_id), {})
+    return (record.get("status") in _CLOSED or bool(record.get("date")) or bool(_quoted_cost(project_id))
+            or _past_submission(row.get("stage", "")))
 
 
 def _lead_status(project_id: int) -> str:
