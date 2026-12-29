@@ -60,7 +60,7 @@ _PAKISTAN_CLIENTS = [
     "Ferozsons Laboratories",
 ]
 
-_HEALTH_OPTIONS = ["On track", "Needs attention", "At risk"]
+_HEALTH_OPTIONS = ["On track", "Needs attention", "At risk", "Closed"]  # Closed: no bid, PO lost, finished
 _INQUIRY_NATURE = [
     "Turnkey project (design, supply, install, commission)",
     "Supply only",
@@ -460,6 +460,7 @@ def _save_bid_decision(row: dict) -> None:
     inquiry = _stage(pid, "inquiry")
     if row["stage"] == _NO_BID:
         inquiry["bid_decision"] = _NO_BID
+        row["health"] = "Closed"
         for field in ("no_bid_reason", "no_bid_note"):
             value = st.session_state.get(_field_key(pid, field))
             if value is not None:
@@ -467,6 +468,8 @@ def _save_bid_decision(row: dict) -> None:
         _log(f"No bid · {row['project']} · {_reason(inquiry.get('no_bid_reason')) or _NOT_RECORDED}")
     elif inquiry.get("bid_decision") == _NO_BID:  # decision reversed: back to the real stage
         inquiry["bid_decision"] = "Bidding"
+        if row["health"] == "Closed":
+            row["health"] = "On track"
         _sync_project_progress(pid)
     for field in ("no_bid_reason", "no_bid_note"):
         st.session_state.pop(_field_key(pid, field), None)
@@ -548,7 +551,7 @@ def _with_current(options: list, current) -> list:
 
 
 _ROW_WIDTHS = [1.9, 1.6, 1.6, 1.2, 1.5, 1.6, 0.9, 1.3, 1.2, 2.9]
-_HEALTH_BADGES = {"On track": "green", "Needs attention": "orange", "At risk": "red"}
+_HEALTH_BADGES = {"On track": "green", "Needs attention": "orange", "At risk": "red", "Closed": "gray"}
 
 
 def _merged_options(base: list[str], extra) -> list[str]:
@@ -730,7 +733,8 @@ def _pending_approvals() -> list[dict]:
 # Chart colours (validated: the first three categorical slots pass every colour-blind check together).
 _BAR = "#257de0"
 _INK_2, _GRID, _AXIS = "#666666", "#e7e7e7", "#c2c2c2"
-_HEALTH_LABEL = {"On track": "🟢 On track", "Needs attention": "🟠 Needs attention", "At risk": "🔴 At risk"}
+_HEALTH_LABEL = {"On track": "🟢 On track", "Needs attention": "🟠 Needs attention", "At risk": "🔴 At risk",
+                 "Closed": "⚪ Closed"}
 # Where a lead stands, in pipeline order. Lost is grey so the live statuses keep the colours.
 _LEAD_STATUS = {"Preparing quote": "#257de0", "Quoted · awaiting PO": "#f47230", "Won (PO received)": "#00b894",
                 "Lost": "#999999", _NO_BID: "#6a4ce2"}
@@ -1227,7 +1231,8 @@ def _demo_leads() -> pd.DataFrame:
             "Lead by": rng.choices(_LEAD_SOURCES, [4, 3, 2, 2])[0],
             "Engineer": _NOT_ASSIGNED if status == "Preparing quote" and age < 4 else rng.choice(_ENGINEERS),
             "Via": rng.choice(["Email", "Email", "Phone", "Tender / portal", "Site visit"]), "Contact": "—",
-            "Status": status, "Stage": stage, "Health": rng.choices(_HEALTH_OPTIONS, [6, 2, 1])[0],
+            "Status": status, "Stage": stage, "Health": "Closed" if status in ("Lost", _NO_BID) else
+            rng.choices(["On track", "Needs attention", "At risk"], [6, 2, 1])[0],
             "Proposal due": due, "Days to due": (due - today).days if status == "Preparing quote" else None,
             "Submitted on": submitted, "Follow-up by": "—",
             "PO status": {"Won (PO received)": "Received", "Lost": "Lost"}.get(status, "Awaiting"),
@@ -1735,8 +1740,12 @@ def _sync_project_progress(project_id: int) -> None:
     settled = sum(_stage_settled(project_id, key, status) for key, status in statuses.items())
     row["progress"] = round(settled / len(statuses) * 100)
     row["stage"] = _current_stage(project_id, statuses)
+    if row["stage"] in (_NO_BID, _PO_LOST):
+        row["health"] = "Closed"  # nothing left to track
+    elif row.get("health") == "Closed" and row["stage"] != "Completed":
+        row["health"] = "On track"  # reopened
     # Let the Projects page rebuild these widgets from the new values.
-    for field in ("stage", "progress"):
+    for field in ("stage", "progress", "health"):
         st.session_state.pop(_field_key(project_id, field), None)
 
 
