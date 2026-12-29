@@ -3,3 +3,4 @@ altair
 pandas
 sqlalchemy>=2.0
 psycopg2-binary
+fpdf2>=2.7

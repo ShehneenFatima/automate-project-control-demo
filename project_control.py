@@ -2413,9 +2413,15 @@ def _tracker() -> None:
     current = _current_stage(pid, statuses)
     po = _stage(pid, "po")
     po_status = _po_status(pid)
-    metrics = st.columns(2)
+    metrics = st.columns([2, 2, 1.2], vertical_alignment="center")
     metrics[0].metric("Current stage", current)
     metrics[1].metric("PO", po_status, _money(po["po_value"]) if po.get("po_value") else None, delta_color="off")
+    metrics[2].download_button(
+        "Project report (PDF)", data=lambda: _report_pdf(pid), on_click="ignore", type="primary",
+        file_name=f"{project['project']} - report {date.today():%Y-%m-%d}.pdf".replace("/", "-"),
+        mime="application/pdf", icon=":material/picture_as_pdf:", key=f"report_pdf_{pid}",
+        help="Summary, schedule & Gantt chart, delays, sourcing, commercial, stages, delivery log and documents: "
+             "as of today. Download it at any stage, or when the project is complete.")
     with st.expander("Summary", icon=":material/table_chart:"):
         _tracker_summary_table(pid, statuses)
 
@@ -2888,6 +2894,125 @@ def _schedule_panel(project: dict) -> None:
             _notify(f"{project['project']} · planned dates filled for {filled} stage(s)")
     if not _bid_due(pid):
         st.caption("Set the **Bid due date** on the Leads page to use **Fill planned dates**.")
+
+
+# ---------------------------------------------------------------------------
+# Project report (PDF)
+# ---------------------------------------------------------------------------
+
+def project_report_data(project: dict) -> dict:
+    """Everything the PDF shows, as plain values (see report.py)."""
+    pid = project["id"]
+    life = _lifecycle(pid)
+    inquiry, po = life.get("inquiry", {}), life.get("po", {})
+    delivery = _delivery_date(project.get("target_delivery"))
+    delay, late_stage = _schedule_delay(pid)
+    fmt = lambda d: d.strftime("%d %b %Y") if d else ""  # noqa: E731
+
+    schedule = []
+    for row in _schedule_frame(pid).to_dict("records"):
+        finished = row["Status"] in _CLOSED and row["Actual finish"]
+        end = row["Actual finish"] if finished else (date.today() if row["Status"] == "In progress" else None)
+        start = row["Actual start"] or (row["Planned start"] if row["Status"] == "In progress" or finished else None) or end
+        stage_delay = None if pd.isna(row["Delay (days)"]) else int(row["Delay (days)"])
+        schedule.append({"stage": row["Stage"], "status": row["Status"], "plan_start": row["Planned start"],
+                         "plan_end": row["Planned finish"], "actual_start": start, "actual_end": end,
+                         "actual_end_saved": row["Actual finish"], "delay": stage_delay})
+    if not any(r["plan_end"] for r in schedule):
+        schedule = []
+
+    cost = float(life.get("cost_sheet", {}).get("total_cost") or 0)
+    margin = float(life.get("margin", {}).get("margin_pct") or 0)
+    totals = _sourcing_totals(pid)
+    commercial = [("BOQ total", _money(_boq_total(pid)) if _boq_total(pid) else ""),
+                  ("Landed cost (sourcing)", _money(totals["landed"]) if totals["landed"] else ""),
+                  ("Cost without GST", _money(cost) if cost else ""),
+                  ("Profit margin", f"{margin:g}%" if margin else ""),
+                  ("Quoted without GST", _money(_quoted_cost(pid)) if _quoted_cost(pid) else ""),
+                  ("Quoted with GST", _money(_quoted_with_gst(pid)) if _quoted_with_gst(pid) else ""),
+                  ("PO status", _po_status(pid)), ("PO number", po.get("po_number", "")),
+                  ("PO value", _money(po["po_value"]) if po.get("po_value") else ""),
+                  ("Spent so far", _money(_actual_cost(pid)) if _actual_cost(pid) else "")]
+    if not any(v for k, v in commercial if k != "PO status"):
+        commercial = []
+
+    sourcing = []
+    for line in _sourcing_lines(pid):
+        terms = (" ".join(x for x in (line.get("incoterm"), line.get("freight_mode")) if x)
+                 if line.get("origin") == "Import" else "")
+        source = (" · ".join(x for x in ("Import", line.get("country") or line.get("currency")) if x)
+                  if line.get("origin") == "Import" else "Local")
+        sourcing.append([line["item"], f"{line['qty']:g} {line['unit']}", line.get("vendor", ""), source, terms,
+                         f"{line['lead_weeks']:g} wk" if line.get("lead_weeks") else "", line.get("status", ""),
+                         f"{_landed(line)['landed']:,.0f}"])
+    sourcing_totals = [("Landed cost", _money(totals["landed"])), ("Local", _money(totals["local"])),
+                       ("Import", _money(totals["import"])),
+                       ("Longest lead time", f"{totals['lead_weeks']:g} weeks" if totals["lead_weeks"] else "-")]
+
+    feedback_fields = ["feedback_date", "feedback_from", "feedback_type", "competitor", "competitor_price",
+                       "feedback", "next_follow_up", "loss_reason", "delay_reason", "delay_note"]
+    po_specs = {spec[0]: spec for spec in next(s for s in _LIFECYCLE if s[0] == "po")[4]}
+    feedback = [(po_specs[name][1], _stage_value_text(po_specs[name], po[name])) for name in feedback_fields
+                if name in po_specs and po.get(name) not in (None, "", 0, 0.0, _NONE)]
+
+    stages = []
+    for number, (key, title, date_label, person_label, fields) in enumerate(_LIFECYCLE, start=1):
+        record = life.get(key, {})
+        items = []
+        if record.get("date"):
+            items.append((date_label, fmt(_days(record["date"]))))
+        if record.get("person"):
+            items.append((person_label, record["person"]))
+        for spec in fields:
+            value = record.get(spec[0])
+            if value not in (None, "", 0, 0.0, _NONE) and spec[0] not in feedback_fields:
+                items.append((spec[1], _stage_value_text(spec, value)))
+        if key in _VISIT_STAGES:
+            visits = _phase_visits(pid, _VISIT_STAGES[key])
+            if visits:
+                items.append(("Visits", f"{len(visits)} recorded"))
+        if record.get("notes"):
+            items.append(("Notes", record["notes"]))
+        if record.get("attachments"):
+            items.append(("Files", f"{len(record['attachments'])} attached"))
+        stages.append({"number": number, "title": title, "status": _stage_status(pid, key), "items": items})
+
+    deliveries = [[fmt(r.get("date")), r["activity"], r["result"], r.get("done_by", ""), r.get("description", "")]
+                  for r in sorted(_deliveries(pid), key=lambda r: r.get("date") or date.min)]
+    documents = [[f["name"], "Lead documents", fmt(f.get("uploaded")), f.get("by", "")]
+                 for f in project.get("documents") or []]
+    for key, title, *_ in _LIFECYCLE:
+        documents += [[f["name"], title, fmt(f.get("uploaded")), f.get("by", "")]
+                      for f in life.get(key, {}).get("attachments", [])]
+
+    status = _lead_status(pid)
+    if delay:
+        delay_note = f"{delay} days behind schedule at {late_stage}."
+    elif delay == 0:
+        delay_note = f"On schedule · {late_stage}."
+    else:
+        delay_note = ""
+    return {
+        "project": project["project"], "customer": project["customer"], "status": status,
+        "generated": date.today().strftime("%d %b %Y"), "user": _current_user(),
+        "summary": [("Inquiry reference", inquiry.get("reference", "")), ("Nature of inquiry", project.get("nature", "")),
+                    ("Lead by", project.get("lead_by", "")), ("Engineer", project.get("assigned_to") or "Not assigned"),
+                    ("Stage", project["stage"]), ("Progress", f"{project['progress']}%"),
+                    ("Health", project["health"]), ("Inquiry received", fmt(_days(inquiry.get("date")))),
+                    ("Bid due date", fmt(_bid_due(pid))),
+                    ("Delivery date", (fmt(delivery) if _delivery_confirmed(project)
+                                       else "Not confirmed" + (f" (tentative {fmt(delivery)})" if delivery else ""))),
+                    ("Customer contact", inquiry.get("source", "")), ("Received via", inquiry.get("channel", ""))],
+        "delay_days": delay, "delay_note": delay_note, "schedule": schedule, "commercial": commercial,
+        "sourcing": sourcing, "sourcing_totals": sourcing_totals, "feedback": feedback, "stages": stages,
+        "deliveries": deliveries, "documents": documents,
+    }
+
+
+def _report_pdf(project_id: int) -> bytes:
+    import report  # fpdf2: loaded only when a report is downloaded
+    project = next(r for r in _saved_projects() if r["id"] == project_id)
+    return report.build_pdf(project_report_data(project))
 
 
 # ---------------------------------------------------------------------------
