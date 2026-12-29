@@ -655,7 +655,13 @@ def _project_view_row(row: dict) -> None:
     else:
         cols[7].write(due.strftime("%d %b %Y"))
     delivery = _delivery_date(row.get("target_delivery"))
-    if delivery is None:
+    if row.get("stage") in (_PO_LOST, _NO_BID):
+        cols[8].write("—")
+    elif not _delivery_confirmed(row):
+        cols[8].markdown(":gray-badge[Not confirmed]",
+                         help=(f"Tentative: {delivery:%d %b %Y}. " if delivery else "")
+                         + "The delivery date is confirmed once the PO is received.")
+    elif delivery is None:
         cols[8].write("—")
     elif delivery < date.today() and _po_received(pid) and _stage_status(pid, "delivery") not in _CLOSED:
         cols[8].markdown(f":red[{delivery:%d %b %Y}]", help="Past the delivery date and not handed over yet")
@@ -695,7 +701,8 @@ def _project_edit_row(row: dict, project_names: list, customers: list, natures: 
                        help="Deadline to submit our proposal / bid to the customer", **common)
     cols[8].date_input("Delivery date", _delivery_date(row.get("target_delivery")), format="DD/MM/YYYY",
                        key=_field_key(pid, "target_delivery"),
-                       help="Date the project must be delivered to the customer (usually as per the PO)", **common)
+                       help="Date the project must be delivered to the customer, as per the PO. Before the PO "
+                            "it shows as Not confirmed (any date entered is kept as tentative).", **common)
     cols[9].selectbox("Health", _HEALTH_OPTIONS,
                       index=_HEALTH_OPTIONS.index(row["health"]) if row["health"] in _HEALTH_OPTIONS else 0,
                       key=_field_key(pid, "health"), **common)
@@ -787,6 +794,15 @@ def _past_submission(stage: str) -> bool:
     if stage not in _PROJECT_STAGES or stage in (_NO_BID,):
         return False
     return _PROJECT_STAGES.index(stage) > _PROJECT_STAGES.index(_STAGE_TITLES["submission"])
+
+
+def _delivery_confirmed(row: dict) -> bool:
+    """The delivery date is only firm once the PO is received; before that it is tentative at most."""
+    if _po_received(row["id"]):
+        return True
+    stage = row.get("stage", "")
+    return (stage in _PROJECT_STAGES and stage not in (_PO_LOST, _NO_BID)
+            and _PROJECT_STAGES.index(stage) > _PROJECT_STAGES.index(_AWAITING_PO))
 
 
 def _submitted(project_id: int) -> bool:
@@ -2791,7 +2807,10 @@ def _delivery_testing() -> None:
     cols = st.columns(5)
     delivery = _delivery_date(project.get("target_delivery"))
     late = delivery and delivery < date.today() and _stage_status(pid, "delivery") not in _CLOSED
-    cols[4].metric("Delivery date", delivery.strftime("%d %b %Y") if delivery else "Not set",
+    confirmed = _delivery_confirmed(project)
+    late = late and confirmed
+    cols[4].metric("Delivery date", "Not confirmed" if not confirmed else delivery.strftime("%d %b %Y")
+                   if delivery else "Not set",
                    delta=f"{(date.today() - delivery).days} days late" if late else None, delta_color="inverse",
                    help="Date the project must be delivered to the customer. Set it in the Delivery date column "
                         "on the Leads page.")
