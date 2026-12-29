@@ -26,6 +26,7 @@ _INITIAL_DATA = {
     "boq": [],
     "expenses": [],
     "deliveries": [],
+    "sourcing": [],
     "lifecycle": {},
     "activity": [],
 }
@@ -128,7 +129,8 @@ def _notify(message: str) -> None:
 # Database sync: every entry is one row; only changed entries are written
 # ---------------------------------------------------------------------------
 
-_LIST_COLLECTIONS = ["projects", "procurement", "transactions", "findings", "design_items", "boq", "expenses", "deliveries", "activity"]
+_LIST_COLLECTIONS = ["projects", "procurement", "transactions", "findings", "design_items", "boq", "expenses", "deliveries",
+                     "sourcing", "activity"]
 
 
 def _iter_attachments(value):
@@ -196,7 +198,7 @@ def _clear_test_data(rows: list) -> list:
             return key in keep_ids
         if collection == "lifecycle":
             return key in keep_ids
-        if collection in ("design_items", "boq", "expenses", "deliveries"):
+        if collection in ("design_items", "boq", "expenses", "deliveries", "sourcing"):
             return str(value.get("project_id")) in keep_ids
         return collection not in _LIST_COLLECTIONS  # old test entries: procurement, findings, activity log…
 
@@ -229,6 +231,7 @@ def _load() -> None:
     _merge_old_boq_approval(data)  # saved on the next sync
     _two_phase_layout(data)
     _rename_people(data)  # saved on the next sync
+    _sourcing_layout(data)
     for row in data["projects"]:  # the PO stage of a lead is now called "Awaiting PO"
         if row.get("stage") == "Purchase order (PO)":
             row["stage"] = _AWAITING_PO
@@ -246,6 +249,22 @@ def _rename_people(data: dict) -> None:
         for entry in row.get("assignments") or []:
             if entry.get("engineer") in _RENAMED_PEOPLE:
                 entry["engineer"] = _RENAMED_PEOPLE[entry["engineer"]]
+
+
+def _sourcing_layout(data: dict) -> None:
+    """Once per project: the Sourcing stage was added after BOQ. Leads already past it are not sent back."""
+    later = ("drawings", "cost_sheet", "margin", "submission", "po")
+    for row in data["projects"]:
+        stages = data["lifecycle"].setdefault(row["id"], {})
+        if stages.get("_layout", 0) >= 5:
+            continue
+        sourcing = stages.setdefault("sourcing", {})
+        moved_on = (any(stages.get(k, {}).get("status") in _CLOSED for k in later)
+                    or stages.get("po", {}).get("po_status") in ("Received", "Lost"))
+        if moved_on and not sourcing.get("status"):
+            sourcing["status"] = "Not applicable"
+            sourcing["notes"] = "Sourcing stage added after this lead had moved past it."
+        stages["_layout"] = 5  # stage / progress on the Leads page are left as they are
 
 
 def _two_phase_layout(data: dict) -> None:
@@ -551,6 +570,7 @@ def _delete_project(project_id: int) -> None:
     data["boq"] = [l for l in data["boq"] if l["project_id"] != project_id]
     data["expenses"] = [e for e in data["expenses"] if e.get("project_id") != project_id]
     data["deliveries"] = [d for d in data["deliveries"] if d.get("project_id") != project_id]
+    data["sourcing"] = [l for l in data.get("sourcing", []) if l.get("project_id") != project_id]
     _editing().discard(project_id)
     st.session_state.projectflow_notice = f"{row['project'] or 'Blank project row'} deleted."
     if row.get("saved"):
@@ -1669,6 +1689,7 @@ _LIFECYCLE = [
         ("summary", "Architecture summary", "textarea"),
     ]),
     ("boq", "BOQ", "Date", "Prepared by", [("boq_total", "BOQ total (PKR)", "money")]),
+    ("sourcing", "Sourcing", "Date", "Sourced by", []),
     ("drawings", "Drawings", "Date", "Prepared by", []),
     ("cost_sheet", "Cost sheet", "Date", "Prepared by", [
         ("total_cost", "Total cost without GST (PKR)", "money"),
@@ -1715,7 +1736,7 @@ for _key, _title, _date_label, _person_label, _fields in _LIFECYCLE:
     if _approval_started and _person_label != "Approved by":
         _fields.insert(0, ("approved_by", "Approved by", "text"))
 
-_PHASE_1 = ["inquiry", "site_survey", "architecture", "boq", "drawings", "cost_sheet", "margin", "submission", "po"]
+_PHASE_1 = ["inquiry", "site_survey", "architecture", "boq", "sourcing", "drawings", "cost_sheet", "margin", "submission", "po"]
 _PHASE_2 = ["budget", "detailed_design", "site_visits", "delivery"]
 _PHASES = [("Phase 1 · Inquiry to PO", _PHASE_1), ("Phase 2 · Project execution (after PO)", _PHASE_2)]
 assert [key for key, *_ in _LIFECYCLE] == _PHASE_1 + _PHASE_2
@@ -2037,6 +2058,8 @@ def _stage_summary(project: dict, key: str) -> None:
         st.caption(f"BOQ lines: **{len(lines)}** · total of lines: **{_money(_boq_lines_total(pid))}** · "
                    "add or change lines on the **BOQ** page. Type the **BOQ total (PKR)** below to use your own "
                    "figure (for example from your Excel BOQ); it is compared with the cost and quoted value.")
+    elif key == "sourcing":
+        _sourcing_panel(project)
     elif key == "drawings":
         items = _design_items(pid)
         files = sum(len(item["attachments"]) for item in items)
@@ -2045,6 +2068,8 @@ def _stage_summary(project: dict, key: str) -> None:
     elif key == "cost_sheet":
         cost = _stage(pid, "cost_sheet").get("total_cost", 0.0)
         hint = f" · without-GST cost + {_GST_RATE:g}% GST = **{_money(cost * (1 + _GST_RATE / 100))}**" if cost else ""
+        sourced = _sourcing_totals(pid)["landed"]
+        hint += f" · landed cost from sourcing: **{_money(sourced)}**" if sourced else ""
         st.caption(f"For reference, BOQ total: **{_money(_boq_total(pid))}**{hint}. "
                    "Profit margin and the suggested quote use the cost without GST.")
     elif key == "margin":
@@ -2419,6 +2444,236 @@ def _tracker_summary_table(pid: int, statuses: dict) -> None:
         hide_index=True,
         width="stretch",
     )
+
+
+# ---------------------------------------------------------------------------
+# Sourcing (Inquiry to PO): vendor quotations, local or import, with landed cost
+# ---------------------------------------------------------------------------
+# As in ERPs (Odoo / ERPNext "landed cost"): the supplier price plus freight, insurance, duties and clearing
+# gives the landed cost used for costing. Sales tax and income tax paid at import are shown separately:
+# for a registered company they are adjustable / recoverable, so they are not part of the cost.
+
+_ORIGINS = ["Local", "Import"]
+_CURRENCIES = ["USD", "EUR", "GBP", "CNY", "AED", "JPY", "SAR", "TRY", "CHF"]
+_INCOTERMS = ["EXW", "FCA", "FOB", "CFR", "CIF", "CPT", "CIP", "DAP", "DDP"]
+_FREIGHT_INCLUDED = {"CFR", "CIF", "CPT", "CIP", "DAP", "DDP"}  # supplier pays main freight
+_FREIGHT_MODES = ["Sea", "Air", "Courier", "Road"]
+_SOURCING_STATUS = ["Quotation requested", "Quotation received", "Selected", "Not selected"]
+_SOURCING_BADGES = {"Quotation requested": "gray", "Quotation received": "blue", "Selected": "green",
+                    "Not selected": "orange"}
+# Typical import levies in Pakistan (rates depend on the HS code: check the current FBR tariff).
+_IMPORT_DEFAULTS = {"insurance_pct": 1.0, "cd_pct": 0.0, "acd_pct": 0.0, "rd_pct": 0.0, "st_pct": 18.0,
+                    "ast_pct": 3.0, "it_pct": 0.0}
+
+
+def _sourcing_lines(project_id: int) -> list[dict]:
+    return [l for l in _data().setdefault("sourcing", []) if l["project_id"] == project_id]
+
+
+def _landed(line: dict) -> dict:
+    """All amounts in PKR. landed = cost for costing; taxes = sales / income tax paid at import or GST."""
+    qty = float(line.get("qty") or 0)
+    if line.get("origin") == "Import":
+        fx = float(line.get("fx_rate") or 0)
+        goods = qty * float(line.get("unit_price") or 0) * fx
+        freight = float(line.get("freight") or 0) * fx
+        insurance = (goods + freight) * float(line.get("insurance_pct") or 0) / 100
+        cif = goods + freight + insurance  # assessable value for customs
+        duties = cif * sum(float(line.get(k) or 0) for k in ("cd_pct", "acd_pct", "rd_pct")) / 100
+        charges = sum(float(line.get(k) or 0) for k in ("clearing", "port", "inland"))
+        sales_tax = (cif + duties) * (float(line.get("st_pct") or 0) + float(line.get("ast_pct") or 0)) / 100
+        income_tax = (cif + duties + sales_tax) * float(line.get("it_pct") or 0) / 100
+        landed = cif + duties + charges
+        return {"goods": goods, "freight": freight + insurance, "duties": duties, "charges": charges,
+                "landed": landed, "taxes": sales_tax + income_tax, "per_unit": landed / qty if qty else 0}
+    goods = qty * float(line.get("unit_price") or 0)
+    transport = float(line.get("transport") or 0)
+    gst = goods * float(line.get("gst_pct") or 0) / 100
+    landed = goods + transport
+    return {"goods": goods, "freight": transport, "duties": 0.0, "charges": 0.0, "landed": landed, "taxes": gst,
+            "per_unit": landed / qty if qty else 0}
+
+
+def _sourcing_totals(project_id: int) -> dict:
+    """Selected lines (or, while none is selected, every line except rejected ones)."""
+    lines = [l for l in _sourcing_lines(project_id) if l.get("status") != "Not selected"]
+    selected = [l for l in lines if l.get("status") == "Selected"] or lines
+    figures = [(_landed(l), l) for l in selected]
+    weeks = [float(l.get("lead_weeks") or 0) for l in selected]
+    return {
+        "lines": len(selected),
+        "local": sum(f["landed"] for f, l in figures if l.get("origin") != "Import"),
+        "import": sum(f["landed"] for f, l in figures if l.get("origin") == "Import"),
+        "landed": sum(f["landed"] for f, _ in figures),
+        "taxes": sum(f["taxes"] for f, _ in figures),
+        "lead_weeks": max(weeks, default=0),
+    }
+
+
+def _last_fx(currency: str) -> float:
+    rates = [l["fx_rate"] for l in _data().get("sourcing", [])
+             if l.get("currency") == currency and l.get("fx_rate")]
+    return float(rates[-1]) if rates else 0.0
+
+
+@st.dialog("Sourcing line", width="large")
+def _sourcing_dialog(project_id: int, line_id: str | None) -> None:
+    lines = _data().setdefault("sourcing", [])
+    line = next((l for l in lines if l["id"] == line_id), None) or {}
+    group = f"sourcing_{project_id}_{line_id or 'new'}"
+    k = lambda name: f"{group}_{name}_{_form_version(group)}"
+    get = lambda name, default=None: line.get(name, default)
+
+    cols = st.columns([3, 1, 1])
+    item = cols[0].text_input("Item / material", value=get("item", ""), key=k("item"),
+                              placeholder="e.g. PLC CPU S7-1500, VFD 37 kW, MCC panel").strip()
+    qty = cols[1].number_input("Quantity", min_value=0.0, value=float(get("qty", 1.0)), step=1.0, key=k("qty"))
+    units = _with_current(_UNITS, get("unit"))
+    unit = cols[2].selectbox("Unit", units, index=_index_of(units, get("unit"), 0), accept_new_options=True,
+                             key=k("unit"))
+    cols = st.columns([2, 1, 1.4])
+    vendor = cols[0].text_input("Vendor / supplier", value=get("vendor", ""), key=k("vendor")).strip()
+    origin = cols[1].segmented_control("Source", _ORIGINS, default=get("origin", "Local"), key=k("origin"),
+                                       required=True)
+    status = cols[2].selectbox("Status", _SOURCING_STATUS,
+                               index=_index_of(_SOURCING_STATUS, get("status"), 1), key=k("status"))
+    values = {}
+    if origin == "Import":
+        st.markdown("**Supplier price** :gray[· duty is charged on the CIF value]")
+        cols = st.columns(4)
+        values["country"] = cols[0].text_input("Country of origin", value=get("country", ""), key=k("country")).strip()
+        currencies = _with_current(_CURRENCIES, get("currency"))
+        currency = cols[1].selectbox("Currency", currencies, index=_index_of(currencies, get("currency"), 0),
+                                     accept_new_options=True, key=k("currency"))
+        values["currency"] = currency
+        values["fx_rate"] = cols[2].number_input(f"Exchange rate (PKR per {currency})", min_value=0.0,
+                                                 value=float(get("fx_rate") or _last_fx(currency)), step=0.5,
+                                                 key=k(f"fx_{currency}"))
+        values["unit_price"] = cols[3].number_input(f"Unit price ({currency})", min_value=0.0,
+                                                    value=float(get("unit_price", 0.0)), step=10.0, key=k("price_fx"))
+        st.markdown("**Freight & insurance**")
+        cols = st.columns(4)
+        incoterm = cols[0].selectbox("Incoterm", _INCOTERMS, index=_index_of(_INCOTERMS, get("incoterm"), 2),
+                                     key=k("incoterm"), help="EXW / FCA / FOB: we pay the main freight. "
+                                     "CFR / CIF / CPT / CIP / DAP / DDP: the supplier's price includes it.")
+        values["incoterm"] = incoterm
+        values["freight_mode"] = cols[1].selectbox("Freight mode", _FREIGHT_MODES,
+                                                   index=_index_of(_FREIGHT_MODES, get("freight_mode"), 0),
+                                                   key=k("mode"))
+        values["freight"] = cols[2].number_input(f"Freight cost ({currency})", min_value=0.0,
+                                                 value=0.0 if incoterm in _FREIGHT_INCLUDED else float(get("freight", 0.0)),
+                                                 step=10.0, key=k(f"freight_{incoterm in _FREIGHT_INCLUDED}"),
+                                                 disabled=incoterm in _FREIGHT_INCLUDED,
+                                                 help="Forwarder's quote. Included in the price for this Incoterm."
+                                                 if incoterm in _FREIGHT_INCLUDED else "Forwarder's quote")
+        values["insurance_pct"] = cols[3].number_input("Marine insurance (% of value)", min_value=0.0,
+                                                       value=float(get("insurance_pct", _IMPORT_DEFAULTS["insurance_pct"])),
+                                                       step=0.1, key=k("ins"))
+        st.markdown("**Customs** :gray[· rates depend on the HS code: check the current FBR tariff]")
+        cols = st.columns(4)
+        values["hs_code"] = cols[0].text_input("HS code", value=get("hs_code", ""), key=k("hs")).strip()
+        for col, (name, label) in zip(cols[1:], [("cd_pct", "Customs duty %"), ("acd_pct", "Additional CD %"),
+                                                 ("rd_pct", "Regulatory duty %")]):
+            values[name] = col.number_input(label, min_value=0.0, value=float(get(name, _IMPORT_DEFAULTS[name])),
+                                            step=1.0, key=k(name))
+        cols = st.columns(4)
+        for col, (name, label) in zip(cols, [("st_pct", "Sales tax % (adjustable)"),
+                                             ("ast_pct", "Additional sales tax %"),
+                                             ("it_pct", "Withholding income tax %")]):
+            values[name] = col.number_input(label, min_value=0.0, value=float(get(name, _IMPORT_DEFAULTS[name])),
+                                            step=0.5, key=k(name))
+        st.markdown("**Clearing & delivery to site (PKR)**")
+        cols = st.columns(3)
+        for col, (name, label) in zip(cols, [("clearing", "Clearing & forwarding agent"),
+                                             ("port", "Port / terminal / demurrage"),
+                                             ("inland", "Inland transport to site")]):
+            values[name] = col.number_input(label, min_value=0.0, value=float(get(name, 0.0)), step=1000.0,
+                                            format="%.0f", key=k(name))
+    else:
+        cols = st.columns(3)
+        values["unit_price"] = cols[0].number_input("Unit price without GST (PKR)", min_value=0.0,
+                                                    value=float(get("unit_price", 0.0)), step=100.0, format="%.0f",
+                                                    key=k("price_pkr"))
+        values["gst_pct"] = cols[1].number_input("GST % (adjustable)", min_value=0.0,
+                                                 value=float(get("gst_pct", _GST_RATE)), step=1.0, key=k("gst"))
+        values["transport"] = cols[2].number_input("Delivery / transport (PKR)", min_value=0.0,
+                                                   value=float(get("transport", 0.0)), step=1000.0, format="%.0f",
+                                                   key=k("transport"))
+    cols = st.columns([1, 1, 1, 2])
+    lead = cols[0].number_input("Lead time (weeks)", min_value=0.0, value=float(get("lead_weeks", 0.0)), step=1.0,
+                                key=k("lead"), help="From order to delivery at site, incl. shipping and clearance")
+    quote_ref = cols[1].text_input("Quotation ref.", value=get("quote_ref", ""), key=k("ref")).strip()
+    quote_date = cols[2].date_input("Quotation date", value=get("quote_date"), format="DD/MM/YYYY", key=k("qdate"))
+    notes = cols[3].text_input("Notes", value=get("notes", ""), key=k("notes")).strip()
+
+    draft = {"project_id": project_id, "item": item, "qty": qty, "unit": unit or "Nos", "vendor": vendor,
+             "origin": origin, "status": status, "lead_weeks": lead, "quote_ref": quote_ref, "quote_date": quote_date,
+             "notes": notes, **values}
+    f = _landed(draft)
+    with st.container(border=True):
+        cols = st.columns(4)
+        cols[0].metric("Goods value", _money(f["goods"]))
+        cols[1].metric("Freight & insurance" if origin == "Import" else "Transport", _money(f["freight"]))
+        cols[2].metric("Duties & charges", _money(f["duties"] + f["charges"]))
+        cols[3].metric("Landed cost", _money(f["landed"]),
+                       f"{_money(f['per_unit'])} per {unit or 'unit'}" if qty else None, delta_color="off",
+                       delta_arrow="off")
+        st.caption(f"Plus **{_money(f['taxes'])}** {'sales tax / income tax at import' if origin == 'Import' else 'GST'}"
+                   " (paid, but adjustable, so not part of the cost).")
+    with st.container(horizontal=True):
+        if st.button("Save line", type="primary", icon=":material/save:", key=k("save")):
+            if not item or qty <= 0:
+                st.error("Enter the item and a quantity above zero.")
+                return
+            if origin == "Import" and not values.get("fx_rate"):
+                st.error("Enter the exchange rate.")
+                return
+            if line:
+                line.clear()
+                line.update(id=line_id, **draft)
+            else:
+                lines.append({"id": uuid.uuid4().hex, **draft})
+            _reset_form(group)
+            _notify(f"Sourcing · {item} · {origin} · landed {_money(f['landed'])}")
+        if line and st.button("Delete line", icon=":material/delete:", key=k("delete")):
+            lines.remove(line)
+            _reset_form(group)
+            _notify(f"Sourcing line deleted · {item}")
+
+
+def _sourcing_panel(project: dict) -> None:
+    pid = project["id"]
+    lines = _sourcing_lines(pid)
+    totals = _sourcing_totals(pid)
+    if lines:
+        cols = st.columns(4)
+        cols[0].metric("Landed cost", _money(totals["landed"]), help="Selected lines, or all quoted lines while "
+                       "none is selected. Excludes rejected quotations.")
+        cols[1].metric("Local", _money(totals["local"]))
+        cols[2].metric("Import", _money(totals["import"]))
+        cols[3].metric("Longest lead time", f"{totals['lead_weeks']:g} weeks" if totals["lead_weeks"] else "—")
+        for line in lines:
+            f = _landed(line)
+            with st.container(border=True, horizontal=True, vertical_alignment="center"):
+                with st.container(width="stretch"):
+                    origin = (f":violet-badge[:material/flight: Import · {line.get('country') or line.get('currency')}]"
+                              if line.get("origin") == "Import" else ":blue-badge[:material/local_shipping: Local]")
+                    badge = _SOURCING_BADGES.get(line.get("status"), "gray")
+                    st.markdown(f"**{line['item']}** · {line['qty']:g} {line['unit']} · {origin} "
+                                f":{badge}-badge[{line.get('status')}]  \n"
+                                f":gray[{line.get('vendor') or 'Vendor not set'}"
+                                + (" · " + " · ".join(x for x in (line.get("incoterm"), line.get("freight_mode")) if x)
+                                   if line.get("origin") == "Import" else "")
+                                + (f" · {line['lead_weeks']:g} weeks" if line.get("lead_weeks") else "")
+                                + f"] · landed **{_money(f['landed'])}**")
+                if st.button("", icon=":material/edit:", key=f"sourcing_edit_{line['id']}", help="Edit / delete"):
+                    _sourcing_dialog(pid, line["id"])
+    else:
+        st.caption("No vendor quotations yet. Add each item to source: local, or imported with freight, "
+                   "duties and clearing, to get its landed cost.")
+    if st.button("Add sourcing line", icon=":material/add:", key=f"sourcing_add_{pid}"):
+        _reset_form(f"sourcing_{pid}_new")
+        _sourcing_dialog(pid, None)
 
 
 # ---------------------------------------------------------------------------
