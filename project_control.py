@@ -90,6 +90,8 @@ _NO_BID_REASONS = ["Service terms too demanding (24/7, holidays, response time)"
                    "Other"]
 _BID_DECISIONS = ["Bidding", "No bid (declined)"]
 _NO_BID = "No bid (declined)"
+_FEEDBACK_TYPES = ["Still under evaluation", "Budget / approval awaited", "Technical clarification asked",
+                   "Price negotiation", "Project postponed", "Awarded to competitor", "Project cancelled", "Other"]
 _LOSS_REASONS = ["Price / margin too high", "Technical non-compliance", "Client budget cancelled / on hold",
                  "Lost to competitor", "Delivery time", "No response from client", "Other"]
 _COMMENT_FIELDS = [
@@ -875,6 +877,8 @@ def _leads_frame(projects: list[dict]) -> pd.DataFrame:
             "Lost reason": _reason(_lifecycle(pid).get("po", {}).get("loss_reason")),
             "No-bid reason": _reason(inquiry.get("no_bid_reason")),
             "Delay days": _schedule_delay(pid)[0], "Late stage": _schedule_delay(pid)[1],
+            "Feedback": _reason(_lifecycle(pid).get("po", {}).get("feedback_type")),
+            "Next follow-up": _lifecycle(pid).get("po", {}).get("next_follow_up"),
             "Margin %": float(_lifecycle(pid).get("margin", {}).get("margin_pct") or 0) or None,
         })
     return pd.DataFrame(rows)
@@ -1321,6 +1325,9 @@ def _demo_leads() -> pd.DataFrame:
             "Lost reason": rng.choices(_LOSS_REASONS, [5, 2, 2, 3, 1, 1, 1])[0] if status == "Lost" else None,
             "Delay days": (lambda r: r.choice([3, 5, 7, 9, 12, 16, 21]) if r.random() < 0.35 else 0)(random.Random(n * 7))
             if status in ("Preparing quote", "Quoted · awaiting PO") else None,
+            "Feedback": random.Random(n * 3).choice(_FEEDBACK_TYPES[:5]) if status == "Quoted · awaiting PO" else None,
+            "Next follow-up": date.fromordinal(today.toordinal() + random.Random(n * 5).randint(-4, 10))
+            if status == "Quoted · awaiting PO" else None,
             "Late stage": random.Random(n * 7 + 1).choice(phase_1) if status == "Preparing quote"
             else _STAGE_TITLES["po"] if status == "Quoted · awaiting PO" else "",
             "No-bid reason": random.Random(n).choices(_NO_BID_REASONS, [4, 2, 3, 2, 1, 2, 1, 1, 1])[0]
@@ -1407,9 +1414,10 @@ def _dashboard() -> None:
             today = date.today()
             waiting = waiting.assign(**{"Days waiting": waiting["Submitted on"].map(
                 lambda d: (today - d).days if d and not pd.isna(d) else None)})
-            st.dataframe(waiting[["Project", "Submitted on", "Days waiting"]].sort_values(
+            st.dataframe(waiting[["Project", "Days waiting", "Feedback", "Next follow-up"]].sort_values(
                 "Days waiting", ascending=False), height=table_height - 10, hide_index=True, width="stretch",
-                column_config=_LEAD_COLUMNS)
+                column_config={**_LEAD_COLUMNS, "Feedback": st.column_config.TextColumn(width=120),
+                               "Next follow-up": st.column_config.DateColumn("Follow-up", format="DD MMM", width=75)})
     with cards[1].container(border=True, height=_TABLE_CARD):
         delay_tab, loss_tab, no_bid_tab, margin_tab = st.tabs(["Why delayed", "Why POs lost", "Why no bid",
                                                                 "Winning margin"])
@@ -1729,6 +1737,14 @@ _LIFECYCLE = [
         ("delay_reason", "If the PO is delayed: reason", "select", [_NONE, *_DELAY_REASONS]),
         ("loss_reason", "If lost: why the PO was not awarded", "select", [_NONE, *_LOSS_REASONS]),
         ("delay_note", "Delay / loss details", "text"),
+        # Client feedback while the PO has not come (or after it was lost)
+        ("feedback_date", "If PO not received: client feedback date", "date"),
+        ("feedback_from", "Feedback from (client contact)", "text"),
+        ("feedback_type", "Client feedback", "select", [_NONE, *_FEEDBACK_TYPES]),
+        ("competitor", "Awarded to (competitor), if known", "text"),
+        ("competitor_price", "Competitor price (PKR), if known", "money"),
+        ("feedback", "Feedback details", "textarea"),
+        ("next_follow_up", "Next follow-up date", "date"),
     ]),
     # ---- Phase 2: project execution (after the PO) ----
     # Purchase request: budget approval (by the CEO) and procurement in one stage
