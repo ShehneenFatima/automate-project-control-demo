@@ -82,6 +82,13 @@ _ENGINEERS = ["Shehneen Fatima", "Zamna Rehman", "Sir Azeem", "Sir Munawar", "Ma
 _NONE = "—"
 _DELAY_REASONS = ["Internal approval", "Sourcing / vendor quotations", "Budget approval", "Technical issues / clarifications",
                   "Margin / pricing", "Client-side delay", "Other"]
+# Our own decision not to quote (a no-bid), e.g. a tender whose service terms we can't meet.
+_NO_BID_REASONS = ["Service terms too demanding (24/7, holidays, response time)", "Outside our scope / capability",
+                   "Technical complexity", "Commercial / payment terms", "Penalties / liquidated damages",
+                   "Not enough resources / capacity", "Deadline too short to prepare", "Low margin / not viable",
+                   "Other"]
+_BID_DECISIONS = ["Bidding", "No bid (declined)"]
+_NO_BID = "No bid (declined)"
 _LOSS_REASONS = ["Price / margin too high", "Technical non-compliance", "Client budget cancelled / on hold",
                  "Lost to competitor", "Delivery time", "No response from client", "Other"]
 _COMMENT_FIELDS = [
@@ -390,7 +397,8 @@ def _editing() -> set:
 
 def _clear_row_widgets(project_id: int) -> None:
     """Forget a row's edit widgets so the next edit starts from the saved values."""
-    names = [*_ROW_FIELDS, *(f"comment_{field}" for field, _ in _COMMENT_FIELDS), "comment_new_field", "comment_new_text"]
+    names = [*_ROW_FIELDS, *(f"comment_{field}" for field, _ in _COMMENT_FIELDS), "comment_new_field", "comment_new_text",
+             "no_bid_reason", "no_bid_note"]
     for name in names:
         st.session_state.pop(_field_key(project_id, name), None)
 
@@ -439,10 +447,48 @@ def _save_project_row(project_id: int) -> None:
     row.update(draft)
     row["saved"] = True
     _assign(row, engineer)
+    _save_bid_decision(row)
     _clear_row_widgets(project_id)
     _editing().discard(project_id)
     st.session_state.projectflow_notice = f"{row['project']} saved."
     _log(f"Project saved · {row['project']} · {row['customer']}")
+
+
+def _save_bid_decision(row: dict) -> None:
+    """Stage "No bid (declined)" on the Leads page = our decision not to quote, with its reason."""
+    pid = row["id"]
+    inquiry = _stage(pid, "inquiry")
+    if row["stage"] == _NO_BID:
+        inquiry["bid_decision"] = _NO_BID
+        for field in ("no_bid_reason", "no_bid_note"):
+            value = st.session_state.get(_field_key(pid, field))
+            if value is not None:
+                inquiry[field] = value.strip() if isinstance(value, str) else value
+        _log(f"No bid · {row['project']} · {_reason(inquiry.get('no_bid_reason')) or _NOT_RECORDED}")
+    elif inquiry.get("bid_decision") == _NO_BID:  # decision reversed: back to the real stage
+        inquiry["bid_decision"] = "Bidding"
+        _sync_project_progress(pid)
+    for field in ("no_bid_reason", "no_bid_note"):
+        st.session_state.pop(_field_key(pid, field), None)
+
+
+def _no_bid_inputs(row: dict) -> None:
+    """Under a row being edited whose stage is set to No bid: why we are not quoting."""
+    pid = row["id"]
+    if st.session_state.get(_field_key(pid, "stage")) != _NO_BID:
+        return
+    inquiry = _lifecycle(pid).get("inquiry", {})
+    with st.container(border=True):
+        st.markdown(f":violet-badge[:material/do_not_disturb_on: {_NO_BID}] Why are we not quoting "
+                    f"**{row['project'] or 'this lead'}**?")
+        left, right = st.columns([1, 2])
+        options = [_NONE, *_NO_BID_REASONS]
+        left.selectbox("Reason", options, index=_index_of(options, inquiry.get("no_bid_reason"), 0),
+                       key=_field_key(pid, "no_bid_reason"))
+        right.text_area("Details", value=inquiry.get("no_bid_note", ""), height=90, key=_field_key(pid, "no_bid_note"),
+                        placeholder="e.g. 1-year O&M contract: 24/7 call-outs incl. Sundays and Eid, 24 emergency "
+                                    "shutdown visits + 4 preventive visits")
+        st.caption("Click save on the row to keep this. The lead then counts under **Lost / no bid** on the Dashboard.")
 
 
 def _current_user() -> str:
@@ -631,6 +677,7 @@ def _project_edit_row(row: dict, project_names: list, customers: list, natures: 
         else:
             st.button("", icon=":material/delete:", key=f"project_{pid}_delete", help="Discard this new row",
                       on_click=_delete_project, args=(pid,))
+    _no_bid_inputs(row)
 
 
 def _project_editor_rows() -> None:
@@ -686,7 +733,7 @@ _INK_2, _GRID, _AXIS = "#666666", "#e7e7e7", "#c2c2c2"
 _HEALTH_LABEL = {"On track": "🟢 On track", "Needs attention": "🟠 Needs attention", "At risk": "🔴 At risk"}
 # Where a lead stands, in pipeline order. Lost is grey so the live statuses keep the colours.
 _LEAD_STATUS = {"Preparing quote": "#257de0", "Quoted · awaiting PO": "#f47230", "Won (PO received)": "#00b894",
-                "Lost": "#999999"}
+                "Lost": "#999999", _NO_BID: "#6a4ce2"}
 
 
 def _style(chart):
@@ -705,6 +752,8 @@ def _submitted(project_id: int) -> bool:
 
 
 def _lead_status(project_id: int) -> str:
+    if _declined(project_id):
+        return _NO_BID
     po = _po_status(project_id)
     if po == "Lost":
         return "Lost"
@@ -743,6 +792,7 @@ def _leads_frame(projects: list[dict]) -> pd.DataFrame:
             "Proposal delay": _reason(submission.get("delay_reason")),
             "PO delay": _reason(_lifecycle(pid).get("po", {}).get("delay_reason")),
             "Lost reason": _reason(_lifecycle(pid).get("po", {}).get("loss_reason")),
+            "No-bid reason": _reason(inquiry.get("no_bid_reason")),
             "Margin %": float(_lifecycle(pid).get("margin", {}).get("margin_pct") or 0) or None,
         })
     return pd.DataFrame(rows)
@@ -810,9 +860,10 @@ def _lead_list(title: str, ids: list) -> None:
         return
     columns = ["Reference", "Project", "Customer", "Lead by", "Engineer", "Received", "Status", "Stage", "Proposal due"]
     rows = frame[frame["id"].isin(ids)]
-    if (rows["Status"] == "Lost").any():  # lost inquiries: show why, instead of the stage
-        columns = [*columns[:6], "Submitted on", "Lost reason"]
-    shown = rows.assign(**{"Lost reason": rows["Lost reason"].fillna(_NOT_RECORDED)}).set_index("id")[columns]
+    if rows["Status"].isin(["Lost", _NO_BID]).any():  # lost / declined: show why, instead of the stage
+        columns = [*columns[:6], "Status", "Submitted on", "Reason"]
+    reason = rows["Lost reason"].where(rows["Status"] == "Lost", rows["No-bid reason"])
+    shown = rows.assign(Reason=reason.fillna(_NOT_RECORDED)).set_index("id")[columns]
     engineers = [*_merged_options(_ENGINEERS, set(shown["Engineer"]) - {_NOT_ASSIGNED}), _NOT_ASSIGNED]
     edited = st.data_editor(
         shown, hide_index=True, width="stretch", key=f"lead_list_{title}",
@@ -848,7 +899,7 @@ def _lead_tiles(frame: pd.DataFrame) -> None:
     days = preparing["Days to due"]
     received = frame["Received"].map(lambda d: bool(d) and not pd.isna(d) and (d.year, d.month) == (today.year, today.month))
     won = frame[frame["Status"] == "Won (PO received)"]
-    quoted = frame[frame["Status"] != "Preparing quote"]
+    quoted = frame[~frame["Status"].isin(["Preparing quote", _NO_BID])]
     win_rate = f"Win rate {len(won) / len(quoted) * 100:.0f}% of quoted" if len(quoted) else "No quotes yet"
     tiles = [
         ("Open", "Inquiries still being quoted", ":material/inbox:", "blue", preparing),
@@ -859,7 +910,8 @@ def _lead_tiles(frame: pd.DataFrame) -> None:
         ("Awaiting PO", "Quoted to customer", ":material/hourglass_top:", "gray",
          frame[frame["Status"] == "Quoted · awaiting PO"]),
         ("POs won", win_rate, ":material/workspace_premium:", "green", won),
-        ("Lost", "POs not awarded", ":material/cancel:", "gray", frame[frame["Status"] == "Lost"]),
+        ("Lost / no bid", "POs not awarded, or inquiries we declined to quote", ":material/cancel:", "gray",
+         frame[frame["Status"].isin(["Lost", _NO_BID])]),
     ]
     cols = st.columns(len(tiles), border=True, gap="small")
     for col, (label, note, icon, color, rows) in zip(cols, tiles):
@@ -877,14 +929,15 @@ def _status_donut(frame: pd.DataFrame):
     total = int(counts.sum())
     data = pd.DataFrame({"Status": list(_LEAD_STATUS), "Inquiries": [int(counts.get(s, 0)) for s in _LEAD_STATUS]})
     short = {"Preparing quote": "Preparing", "Quoted · awaiting PO": "Awaiting", "Won (PO received)": "Won",
-             "Lost": "Lost"}
+             "Lost": "Lost", _NO_BID: "No bid"}
     data["Label"] = [f"{short[s]} {n} · {n / total * 100:.0f}%" for s, n in zip(data["Status"], data["Inquiries"])]
     pick = alt.selection_point(fields=["Status"], name="status")
-    arc = alt.Chart(data).mark_arc(innerRadius=44, outerRadius=70, stroke="white", strokeWidth=2).encode(
+    arc = alt.Chart(data).mark_arc(innerRadius=40, outerRadius=62, stroke="white", strokeWidth=2).encode(
         theta=alt.Theta("Inquiries:Q", stack=True),
         color=alt.Color("Label:N", sort=list(data["Label"]),
                         scale=alt.Scale(domain=list(data["Label"]), range=list(_LEAD_STATUS.values())),
-                        legend=alt.Legend(orient="bottom", columns=2, labelLimit=130, columnPadding=8, labelFontSize=11)),
+                        legend=alt.Legend(orient="bottom", columns=3, labelLimit=110, columnPadding=6, labelFontSize=10,
+                                          symbolSize=60, rowPadding=2)),
         opacity=alt.condition(pick, alt.value(1), alt.value(0.35)),
         order=alt.Order("order:Q"),
         tooltip=[alt.Tooltip("Status:N"), alt.Tooltip("Inquiries:Q")],
@@ -1048,6 +1101,22 @@ def _loss_chart(frame: pd.DataFrame):
     return _style((bars + labels).properties(height=alt.Step(22)))
 
 
+def _no_bid_chart(frame: pd.DataFrame):
+    declined = frame[frame["Status"] == _NO_BID]
+    if declined.empty:
+        return None
+    data = declined["No-bid reason"].fillna(_NOT_RECORDED).value_counts().rename_axis("Reason").reset_index(name="Declined")
+    reasons = [*_NO_BID_REASONS[:8], _NOT_RECORDED]
+    bars = alt.Chart(data).mark_bar(cornerRadiusEnd=4, height=14).encode(
+        y=alt.Y("Reason:N", sort=list(data["Reason"]), title=None, axis=alt.Axis(labelLimit=190, labelFontSize=11)),
+        x=alt.X("Declined:Q", title=None, axis=alt.Axis(tickMinStep=1, format="d")),
+        color=alt.Color("Reason:N", scale=alt.Scale(domain=reasons, range=[*_CATEGORICAL, "#999999"]), legend=None),
+        tooltip=[alt.Tooltip("Reason:N"), alt.Tooltip("Declined:Q")],
+    )
+    labels = bars.mark_text(align="left", dx=5, fontSize=11).encode(text="Declined:Q", color=alt.value(_INK_2))
+    return _style((bars + labels).properties(height=alt.Step(22)))
+
+
 # Validated categorical palette (fixed order). A client keeps its colour whatever the filters show.
 _CATEGORICAL = ["#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac", "#008a17", "#6a4ce2", "#ec4647"]
 
@@ -1145,11 +1214,13 @@ def _demo_leads() -> pd.DataFrame:
         elif roll < 0.87:
             status = "Won (PO received)"
         else:
-            status = "Lost"
+            status = "Lost" if n % 2 else _NO_BID
         due = date.fromordinal(received.toordinal() + rng.randint(10, 30))
         submitted = date.fromordinal(received.toordinal() + rng.randint(7, 20)) if status != "Preparing quote" else None
+        submitted = None if status == _NO_BID else submitted
         stage = (rng.choice(phase_1) if status == "Preparing quote" else _STAGE_TITLES["po"]
-                 if status == "Quoted · awaiting PO" else rng.choice(phase_2) if status != "Lost" else _PO_LOST)
+                 if status == "Quoted · awaiting PO" else rng.choice(phase_2) if status not in ("Lost", _NO_BID)
+                 else _PO_LOST if status == "Lost" else _NO_BID)
         rows.append({
             "id": -n, "Reference": f"INQ-{received:%y}-{200 + n}", "Project": name,
             "Customer": rng.choice(_DEMO_CUSTOMERS), "Nature": nature, "Received": received,
@@ -1165,7 +1236,9 @@ def _demo_leads() -> pd.DataFrame:
             "PO delay": rng.choices(_DELAY_REASONS, [1, 1, 5, 3, 3, 4, 1])[0]
             if status == "Quoted · awaiting PO" and rng.random() < 0.6 else None,
             "Lost reason": rng.choices(_LOSS_REASONS, [5, 2, 2, 3, 1, 1, 1])[0] if status == "Lost" else None,
-            "Margin %": round(rng.uniform(12, 38)) if status != "Preparing quote" else None,
+            "No-bid reason": random.Random(n).choices(_NO_BID_REASONS, [4, 2, 3, 2, 1, 2, 1, 1, 1])[0]
+            if status == _NO_BID else None,
+            "Margin %": round(rng.uniform(12, 38)) if status not in ("Preparing quote", _NO_BID) else None,
         })
     return pd.DataFrame(rows)
 
@@ -1240,7 +1313,8 @@ def _dashboard() -> None:
                 "Days waiting", ascending=False), height=table_height - 10, hide_index=True, width="stretch",
                 column_config=_LEAD_COLUMNS)
     with cards[1].container(border=True, height=_TABLE_CARD):
-        delay_tab, loss_tab, margin_tab = st.tabs(["Why delayed", "Why POs lost", "Winning margin"])
+        delay_tab, loss_tab, no_bid_tab, margin_tab = st.tabs(["Why delayed", "Why POs lost", "Why no bid",
+                                                                "Winning margin"])
         with delay_tab:
             chart = _delay_chart(frame)
             if chart is None:
@@ -1252,6 +1326,13 @@ def _dashboard() -> None:
             chart = _loss_chart(frame)
             if chart is None:
                 st.caption("No lost POs.")
+            else:
+                st.altair_chart(chart, width="stretch")
+        with no_bid_tab:
+            chart = _no_bid_chart(frame)
+            if chart is None:
+                st.caption("No declined inquiries. When we decide not to quote, set the lead's stage to "
+                           f"**{_NO_BID}** on the **Leads** page and pick the reason.")
             else:
                 st.altair_chart(chart, width="stretch")
         with margin_tab:
@@ -1517,6 +1598,9 @@ _LIFECYCLE = [
         ("channel", "Received via", "select", ["Email", "Phone", "Site visit", "Tender / portal", "Other"]),
         ("reference", "Inquiry reference", "text"),
         ("due_date", "Proposal due by", "date"),
+        ("bid_decision", "Bid decision", "select", _BID_DECISIONS),
+        ("no_bid_reason", "If no bid: reason", "select", [_NONE, *_NO_BID_REASONS]),
+        ("no_bid_note", "No-bid details (e.g. tender terms we can't meet)", "textarea"),
     ]),
     ("site_survey", "Site survey visits", "Date", "Responsible", []),
     ("architecture", "System architecture", "Date", "Prepared by", [
@@ -1576,7 +1660,7 @@ assert [key for key, *_ in _LIFECYCLE] == _PHASE_1 + _PHASE_2
 _STAGE_TITLES = {key: title for key, title, *_ in _LIFECYCLE}
 _VISIT_STAGES = {"site_survey": "Before PO", "site_visits": "After PO"}  # both read the one list of visits
 _PO_LOST = "PO lost"
-_PROJECT_STAGES = [title for _, title, *_ in _LIFECYCLE] + ["Completed", _PO_LOST]
+_PROJECT_STAGES = [title for _, title, *_ in _LIFECYCLE] + ["Completed", _PO_LOST, _NO_BID]
 
 
 def _lifecycle(project_id: int) -> dict:
@@ -1596,6 +1680,10 @@ def _po_status(project_id: int) -> str:
     if po.get("po_status"):
         return po["po_status"]
     return "Received" if po.get("status") == "Done" else "Awaiting"
+
+
+def _declined(project_id: int) -> bool:
+    return _lifecycle(project_id).get("inquiry", {}).get("bid_decision") == _NO_BID
 
 
 def _po_received(project_id: int) -> bool:
@@ -1629,6 +1717,8 @@ def _stage_settled(project_id: int, key: str, status: str) -> bool:
 
 def _current_stage(project_id: int, statuses: dict) -> str:
     """Before the PO: the first open Phase 1 stage. After the PO: the first open Phase 2 stage."""
+    if _declined(project_id):
+        return _NO_BID
     if _po_status(project_id) == "Lost":
         return _PO_LOST
     keys = _PHASE_2 if _po_received(project_id) else _PHASE_1
