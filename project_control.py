@@ -874,6 +874,7 @@ def _leads_frame(projects: list[dict]) -> pd.DataFrame:
             "PO delay": _reason(_lifecycle(pid).get("po", {}).get("delay_reason")),
             "Lost reason": _reason(_lifecycle(pid).get("po", {}).get("loss_reason")),
             "No-bid reason": _reason(inquiry.get("no_bid_reason")),
+            "Delay days": _schedule_delay(pid)[0], "Late stage": _schedule_delay(pid)[1],
             "Margin %": float(_lifecycle(pid).get("margin", {}).get("margin_pct") or 0) or None,
         })
     return pd.DataFrame(rows)
@@ -1318,6 +1319,10 @@ def _demo_leads() -> pd.DataFrame:
             "PO delay": rng.choices(_DELAY_REASONS, [1, 1, 5, 3, 3, 4, 1])[0]
             if status == "Quoted · awaiting PO" and rng.random() < 0.6 else None,
             "Lost reason": rng.choices(_LOSS_REASONS, [5, 2, 2, 3, 1, 1, 1])[0] if status == "Lost" else None,
+            "Delay days": (lambda r: r.choice([3, 5, 7, 9, 12, 16, 21]) if r.random() < 0.35 else 0)(random.Random(n * 7))
+            if status in ("Preparing quote", "Quoted · awaiting PO") else None,
+            "Late stage": random.Random(n * 7 + 1).choice(phase_1) if status == "Preparing quote"
+            else _STAGE_TITLES["po"] if status == "Quoted · awaiting PO" else "",
             "No-bid reason": random.Random(n).choices(_NO_BID_REASONS, [4, 2, 3, 2, 1, 2, 1, 1, 1])[0]
             if status == _NO_BID else None,
             "Margin %": round(rng.uniform(12, 38)) if status not in ("Preparing quote", _NO_BID) else None,
@@ -1373,7 +1378,18 @@ def _dashboard() -> None:
     table_height = _TABLE_CARD - 75
     cards = st.columns(3, gap="small")
     with cards[0].container(border=True, height=_TABLE_CARD):
-        due_tab, waiting_tab = st.tabs(["Proposals due", "Awaiting PO"])
+        late = frame[frame["Delay days"].fillna(0) > 0].sort_values("Delay days", ascending=False)
+        due_tab, waiting_tab, late_tab = st.tabs(["Proposals due", "Awaiting PO",
+                                                  f"Behind schedule ({len(late)})" if len(late) else "Behind schedule"])
+    with late_tab:
+        if late.empty:
+            st.caption("No lead is behind its planned schedule. Plan each lead in **Project Tracker → "
+                       "Schedule & Gantt chart**.")
+        else:
+            st.dataframe(late[["Project", "Late stage", "Delay days"]], height=table_height - 10, hide_index=True,
+                         width="stretch", column_config={**_LEAD_COLUMNS,
+                         "Late stage": st.column_config.TextColumn("Stage", width=120),
+                         "Delay days": st.column_config.NumberColumn("Late by", format="%d days", width=80)})
     with due_tab:
         due = frame[frame["Status"] == "Preparing quote"].dropna(subset=["Days to due"]).sort_values("Days to due")
         if due.empty:
@@ -2402,6 +2418,13 @@ def _tracker() -> None:
                 st.info("Waiting for the PO. These stages open once **Purchase order (PO) → PO status** is "
                         "set to **Received**.", icon=":material/hourglass_top:")
                 continue
+        if keys is _PHASE_1:
+            panel = f"schedule_panel_{pid}"
+            delay, _ = _schedule_delay(pid)
+            with st.expander("Schedule & Gantt chart" + (f"  —  {delay} days behind" if delay else ""),
+                             icon=":material/view_timeline:", expanded=_open_stages().get(panel, False), key=panel,
+                             on_change=_remember_stage_panel, args=(panel,)):
+                _schedule_panel(project)
         for key in keys:
             number += 1
             _, title, date_label, person_label, fields = next(spec for spec in _LIFECYCLE if spec[0] == key)
@@ -2435,6 +2458,9 @@ def _tracker_summary_table(pid: int, statuses: dict) -> None:
                     "Stage": title,
                     "Status": statuses[key],
                     "Date": _stage_date(pid, key),
+                    "Planned finish": (lambda d: d.strftime("%d %b %Y") if d else "")(
+                        _days(_lifecycle(pid).get(key, {}).get("plan_end"))),
+                    "Delay (days)": _stage_delay(pid, key),
                     "By": _lifecycle(pid).get(key, {}).get("person", ""),
                     "Files": len(_lifecycle(pid).get(key, {}).get("attachments", [])),
                 }
@@ -2674,6 +2700,178 @@ def _sourcing_panel(project: dict) -> None:
     if st.button("Add sourcing line", icon=":material/add:", key=f"sourcing_add_{pid}"):
         _reset_form(f"sourcing_{pid}_new")
         _sourcing_dialog(pid, None)
+
+
+# ---------------------------------------------------------------------------
+# Schedule (Inquiry to PO): planned vs actual dates per stage, Gantt chart and delay
+# ---------------------------------------------------------------------------
+# Stored on each stage: plan_start, plan_end, start (actual start). The actual finish is the stage's own date.
+# Share of the time between inquiry and bid due date that each stage usually takes (for "Fill planned dates").
+_PLAN_WEIGHTS = {"inquiry": 1, "site_survey": 2, "architecture": 2, "boq": 3, "sourcing": 4, "drawings": 3,
+                 "cost_sheet": 2, "margin": 1, "submission": 1}
+_PO_PLAN_DAYS = 30  # expected time from submission to PO
+_ON_TIME, _LATE, _PLANNED = "#257de0", "#ec4647", "#cfdff5"
+
+
+def _days(value) -> date | None:
+    if value is None or (not isinstance(value, (date, datetime)) and pd.isna(value)):
+        return None
+    if isinstance(value, pd.Timestamp):
+        return value.date()
+    return value.date() if isinstance(value, datetime) else value
+
+
+def _stage_delay(project_id: int, key: str) -> int | None:
+    """Days past the planned finish: finished late, or still open after it. None without a plan."""
+    record = _lifecycle(project_id).get(key, {})
+    plan_end = _days(record.get("plan_end"))
+    if plan_end is None:
+        return None
+    status = record.get("status", "Not started")
+    if status == "Not applicable":
+        return 0
+    if status in _CLOSED:
+        finish = _days(record.get("date")) or plan_end
+    else:
+        finish = max(date.today(), plan_end)
+    return max(0, (finish - plan_end).days)
+
+
+def _schedule_delay(project_id: int) -> tuple[int | None, str]:
+    """Where the lead stands against its plan: the delay of the stage it is on now (or the last one closed)."""
+    if _declined(project_id) or _po_status(project_id) == "Lost":
+        return None, ""
+    keys = _PHASE_1
+    current = next((k for k in keys if _stage_status(project_id, k) not in _CLOSED), None)
+    reached = keys[:keys.index(current) + 1] if current else keys
+    planned = [k for k in reached if _lifecycle(project_id).get(k, {}).get("plan_end")]
+    if not planned:
+        return None, ""
+    key = planned[-1]
+    return _stage_delay(project_id, key), _STAGE_TITLES[key]
+
+
+def _schedule_frame(project_id: int) -> pd.DataFrame:
+    rows = []
+    for key in _PHASE_1:
+        record = _lifecycle(project_id).get(key, {})
+        rows.append({
+            "key": key, "Stage": _STAGE_TITLES[key], "Status": record.get("status", "Not started"),
+            "Planned start": _days(record.get("plan_start")), "Planned finish": _days(record.get("plan_end")),
+            "Actual start": _days(record.get("start")), "Actual finish": _days(record.get("date")),
+            "Delay (days)": _stage_delay(project_id, key),
+        })
+    return pd.DataFrame(rows)
+
+
+def _gantt_chart(project_id: int):
+    frame = _schedule_frame(project_id)
+    order = list(frame["Stage"])
+    today = date.today()
+    bars = []
+    for row in frame.to_dict("records"):
+        plan_start, plan_end = row["Planned start"], row["Planned finish"]
+        delay = None if pd.isna(row["Delay (days)"]) else int(row["Delay (days)"])
+        if plan_start and plan_end:
+            bars.append({"Stage": row["Stage"], "Bar": "Planned", "From": plan_start,
+                         "To": plan_end + pd.Timedelta(days=1), "Delay": delay})
+        finished = row["Status"] in _CLOSED and row["Actual finish"]
+        end = row["Actual finish"] if finished else (today if row["Status"] == "In progress" else None)
+        start = row["Actual start"] or (plan_start if row["Status"] == "In progress" or finished else None) or end
+        if start and end:
+            bars.append({"Stage": row["Stage"], "Bar": "Actual · late" if delay else "Actual · on time",
+                         "From": min(start, end), "To": end + pd.Timedelta(days=1), "Delay": delay})
+    if not bars:
+        return None
+    data = pd.DataFrame(bars)
+    data["From"], data["To"] = pd.to_datetime(data["From"]), pd.to_datetime(data["To"])
+    y = alt.Y("Stage:N", sort=order, title=None, axis=alt.Axis(labelLimit=180))
+    x = alt.X("From:T", title=None, axis=alt.Axis(format="%d %b", labelAngle=0, tickCount="week"))
+    tip = [alt.Tooltip("Stage:N"), alt.Tooltip("Bar:N", title="Bar"), alt.Tooltip("From:T", format="%d %b %Y"),
+           alt.Tooltip("To:T", format="%d %b %Y", title="Until"), alt.Tooltip("Delay:Q", title="Delay (days)")]
+    planned = alt.Chart(data[data["Bar"] == "Planned"]).mark_bar(height=16, cornerRadius=3, color=_PLANNED).encode(
+        y=y, x=x, x2="To:T", tooltip=tip)
+    actual = alt.Chart(data[data["Bar"] != "Planned"]).mark_bar(height=7, cornerRadius=3).encode(
+        y=y, x=x, x2="To:T", tooltip=tip,
+        color=alt.Color("Bar:N", scale=alt.Scale(domain=["Actual · on time", "Actual · late"], range=[_ON_TIME, _LATE]),
+                        legend=alt.Legend(orient="top", title=None)))
+    late = data[(data["Bar"] != "Planned") & (data["Delay"].fillna(0) > 0)]
+    labels = alt.Chart(late).mark_text(align="left", dx=4, fontSize=11, color=_LATE).encode(
+        y=y, x="To:T", text=alt.Text("label:N")).transform_calculate(label="'+' + datum.Delay + ' d'")
+    rule = alt.Chart(pd.DataFrame({"t": [pd.Timestamp(today)]})).mark_rule(strokeDash=[4, 3], color=_INK_2).encode(
+        x="t:T", tooltip=[alt.Tooltip("t:T", title="Today", format="%d %b %Y")])
+    return _style((planned + actual + labels + rule).properties(height=alt.Step(26)))
+
+
+def _fill_plan(project_id: int) -> int:
+    """Planned dates for empty stages: spread from the inquiry date to the bid due date by usual effort."""
+    inquiry = _stage(project_id, "inquiry")
+    start = _days(inquiry.get("date")) or date.today()
+    due = _bid_due(project_id)
+    if not due or due <= start:
+        return 0
+    span = (due - start).days
+    total = sum(_PLAN_WEIGHTS.values())
+    filled, cursor, used = 0, start, 0
+    for key, weight in _PLAN_WEIGHTS.items():
+        used += weight
+        end = start + pd.Timedelta(days=round(span * used / total)).to_pytimedelta()
+        record = _stage(project_id, key)
+        if not record.get("plan_start") and not record.get("plan_end"):
+            record["plan_start"], record["plan_end"] = cursor, max(end, cursor)
+            filled += 1
+        cursor = max(end, cursor)
+    po = _stage(project_id, "po")
+    if not po.get("plan_start") and not po.get("plan_end"):
+        po["plan_start"], po["plan_end"] = due, due + pd.Timedelta(days=_PO_PLAN_DAYS).to_pytimedelta()
+        filled += 1
+    return filled
+
+
+def _schedule_panel(project: dict) -> None:
+    pid = project["id"]
+    chart = _gantt_chart(pid)
+    delay, stage = _schedule_delay(pid)
+    if delay:
+        st.error(f"**{delay} days behind schedule** at {stage}.", icon=":material/schedule:")
+    elif delay == 0:
+        st.success(f"On schedule · {stage}", icon=":material/check_circle:")
+    if chart is not None:
+        st.caption(":blue-background[&nbsp;&nbsp;&nbsp;&nbsp;] wide light bars: **planned** · thin bars: **actual** "
+                   "(red when finished late, or still open past the plan) · dashed line: today")
+        st.altair_chart(chart, width="stretch")
+    else:
+        st.caption("Enter planned dates below to see the Gantt chart. **Fill planned dates** spreads the stages "
+                   "between the inquiry date and the bid due date.")
+    frame = _schedule_frame(pid)
+    edited = st.data_editor(
+        frame.drop(columns="key"), hide_index=True, width="stretch", key=f"schedule_{pid}_{_form_version(f'schedule_{pid}')}",
+        disabled=["Stage", "Status", "Delay (days)"],
+        column_config={
+            "Stage": st.column_config.TextColumn(width=170),
+            **{c: st.column_config.DateColumn(c, format="DD MMM YYYY") for c in
+               ("Planned start", "Planned finish", "Actual start", "Actual finish")},
+            "Delay (days)": st.column_config.NumberColumn(format="%d"),
+        })
+    st.caption("Actual finish is the stage's own date (Date received, Submission date, PO date…). "
+               "Delay = days past the planned finish; a stage still open after it counts up to today.")
+    with st.container(horizontal=True):
+        if st.button("Save schedule", type="primary", icon=":material/save:", key=f"schedule_save_{pid}"):
+            for key, (_, row) in zip(frame["key"], edited.iterrows()):
+                record = _stage(pid, key)
+                record["plan_start"], record["plan_end"] = _days(row["Planned start"]), _days(row["Planned finish"])
+                record["start"], record["date"] = _days(row["Actual start"]), _days(row["Actual finish"])
+            _reset_form(f"schedule_{pid}")
+            _notify(f"{project['project']} · schedule saved")
+        if st.button("Fill planned dates", icon=":material/auto_fix_high:", key=f"schedule_fill_{pid}",
+                     help="Spread the empty stages between the inquiry date and the bid due date (PO: "
+                          f"{_PO_PLAN_DAYS} days after). Dates already planned are kept.",
+                     disabled=not _bid_due(pid)):
+            filled = _fill_plan(pid)
+            _reset_form(f"schedule_{pid}")
+            _notify(f"{project['project']} · planned dates filled for {filled} stage(s)")
+    if not _bid_due(pid):
+        st.caption("Set the **Bid due date** on the Leads page to use **Fill planned dates**.")
 
 
 # ---------------------------------------------------------------------------
