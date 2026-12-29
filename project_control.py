@@ -98,9 +98,10 @@ _COMMENT_FIELDS = [
     ("stage", "Stage"),
     ("progress", "Progress"),
     ("bid_due", "Bid due date"),
+    ("target_delivery", "Delivery date"),
     ("health", "Health"),
 ]
-_COMMENT_LABELS = {**dict(_COMMENT_FIELDS), "target_delivery": "Target delivery"}  # older comments
+_COMMENT_LABELS = dict(_COMMENT_FIELDS)
 _PROGRESS_OPTIONS = list(range(0, 101, 5))
 
 def _data() -> dict:
@@ -354,7 +355,10 @@ def _money(amount: float) -> str:
     return f"PKR {abs(amount):,.0f}"
 
 
-def _delivery_date(value: date | str) -> date:
+def _delivery_date(value: date | str | None) -> date | None:
+    """Project delivery date (to the customer). Not the bid due date: that is the proposal deadline."""
+    if not value:
+        return None
     if isinstance(value, datetime):
         return value.date()
     if isinstance(value, date):
@@ -386,7 +390,7 @@ def _add_project_row() -> None:
             "assigned_to": "",
             "stage": _PROJECT_STAGES[0],
             "progress": 0,
-            "target_delivery": date.today(),
+            "target_delivery": None,  # set once the delivery date is known (usually from the PO)
             "health": _HEALTH_OPTIONS[0],
             "comments": {},
             "saved": False,
@@ -394,7 +398,7 @@ def _add_project_row() -> None:
     )
 
 
-_ROW_FIELDS = ["project", "customer", "nature", "lead_by", "assigned_to", "stage", "progress", "bid_due", "health"]
+_ROW_FIELDS = ["project", "customer", "nature", "lead_by", "assigned_to", "stage", "progress", "bid_due", "target_delivery", "health"]
 
 
 def _editing() -> set:
@@ -435,6 +439,7 @@ def _draft_values(project_id: int) -> dict:
         "stage": str(get("stage") or "").strip(),
         "progress": get("progress"),
         "bid_due": get("bid_due"),
+        "target_delivery": get("target_delivery"),
         "health": get("health"),
         "comments": {field: text for field, text in comments.items() if text},
     }
@@ -557,7 +562,7 @@ def _with_current(options: list, current) -> list:
     return options if current in options or current in (None, "") else [*options, current]
 
 
-_ROW_WIDTHS = [1.9, 1.6, 1.6, 1.2, 1.5, 1.6, 0.9, 1.3, 1.2, 2.9]
+_ROW_WIDTHS = [1.75, 1.5, 1.6, 1.1, 1.4, 1.5, 0.95, 1.2, 1.2, 1.1, 2.75]
 _HEALTH_BADGES = {"On track": "green", "Needs attention": "orange", "At risk": "red", "Closed": "gray"}
 
 
@@ -571,6 +576,7 @@ def _stored_values(row: dict) -> dict:
     for field in ("nature", "lead_by", "assigned_to"):
         stored[field] = row.get(field, "")
     stored["bid_due"] = _bid_due(row["id"])
+    stored["target_delivery"] = _delivery_date(row.get("target_delivery"))
     stored["comments"] = row.get("comments", {})
     return stored
 
@@ -645,8 +651,15 @@ def _project_view_row(row: dict) -> None:
         cols[7].markdown(f":red[{due:%d %b %Y}]", help="Past the bid due date and not submitted yet")
     else:
         cols[7].write(due.strftime("%d %b %Y"))
-    cols[8].markdown(f":{_HEALTH_BADGES.get(row['health'], 'gray')}-badge[{row['health']}]")
-    with cols[9].container(horizontal=True, gap="small"):
+    delivery = _delivery_date(row.get("target_delivery"))
+    if delivery is None:
+        cols[8].write("—")
+    elif delivery < date.today() and _po_received(pid) and _stage_status(pid, "delivery") not in _CLOSED:
+        cols[8].markdown(f":red[{delivery:%d %b %Y}]", help="Past the delivery date and not handed over yet")
+    else:
+        cols[8].write(delivery.strftime("%d %b %Y"))
+    cols[9].markdown(f":{_HEALTH_BADGES.get(row['health'], 'gray')}-badge[{row['health']}]")
+    with cols[10].container(horizontal=True, gap="small"):
         _comments_popover(row, editing=False)
         _documents_button(row)
         st.button("", icon=":material/edit:", key=f"project_{pid}_edit", help="Edit this project",
@@ -677,10 +690,13 @@ def _project_edit_row(row: dict, project_names: list, customers: list, natures: 
                       format_func=lambda v: f"{v}%", key=_field_key(pid, "progress"), **common)
     cols[7].date_input("Bid due date", _bid_due(pid), format="DD/MM/YYYY", key=_field_key(pid, "bid_due"),
                        help="Deadline to submit our proposal / bid to the customer", **common)
-    cols[8].selectbox("Health", _HEALTH_OPTIONS,
+    cols[8].date_input("Delivery date", _delivery_date(row.get("target_delivery")), format="DD/MM/YYYY",
+                       key=_field_key(pid, "target_delivery"),
+                       help="Date the project must be delivered to the customer (usually as per the PO)", **common)
+    cols[9].selectbox("Health", _HEALTH_OPTIONS,
                       index=_HEALTH_OPTIONS.index(row["health"]) if row["health"] in _HEALTH_OPTIONS else 0,
                       key=_field_key(pid, "health"), **common)
-    with cols[9].container(horizontal=True, gap="small"):
+    with cols[10].container(horizontal=True, gap="small"):
         _comments_popover(row, editing=True)
         _documents_button(row)
         dirty = not row["saved"] or _draft_values(pid) != _stored_values(row)
@@ -708,7 +724,7 @@ def _project_editor_rows() -> None:
 
     header = st.columns(_ROW_WIDTHS, vertical_alignment="bottom")
     labels = ["Project", "Customer", "Nature of inquiry", "Lead by", "Engineer", "Stage", "Progress",
-              "Bid due date", "Health", ""]
+              "Bid due date", "Delivery date", "Health", ""]
     for col, label in zip(header, labels):
         col.markdown(f"**{label}**")
 
@@ -2757,7 +2773,13 @@ def _delivery_testing() -> None:
     rows = _deliveries(pid)
     stage = _lifecycle(pid).get("delivery", {})
 
-    cols = st.columns(4)
+    cols = st.columns(5)
+    delivery = _delivery_date(project.get("target_delivery"))
+    late = delivery and delivery < date.today() and _stage_status(pid, "delivery") not in _CLOSED
+    cols[4].metric("Delivery date", delivery.strftime("%d %b %Y") if delivery else "Not set",
+                   delta=f"{(date.today() - delivery).days} days late" if late else None, delta_color="inverse",
+                   help="Date the project must be delivered to the customer. Set it in the Delivery date column "
+                        "on the Leads page.")
     cols[0].metric("Delivery stage", _stage_status(pid, "delivery"))
     cols[1].metric("Client acceptance", stage.get("acceptance") or "Pending")
     cols[2].metric("Completed / passed", str(sum(r["result"] in {"Completed / passed", "Accepted by client"} for r in rows)))
