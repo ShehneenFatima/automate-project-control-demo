@@ -1117,7 +1117,7 @@ def _dashboard() -> None:
         st.markdown("## Leads dashboard", width="content")
         st.caption(date.today().strftime("%A, %d %B %Y"), width="stretch")
         filters_slot = st.container(width="content")
-        demo = st.toggle("Demo data", value=True, key="dash_demo", width="content",
+        demo = st.toggle("Demo data", value=False, key="dash_demo", width="content",
                          help="Adds sample inquiries so the charts can be presented. They exist only on this "
                               "page: they are never saved and never appear on Projects or the Project Tracker.")
     projects = _saved_projects()
