@@ -229,6 +229,9 @@ def _load() -> None:
     _merge_old_boq_approval(data)  # saved on the next sync
     _two_phase_layout(data)
     _rename_people(data)  # saved on the next sync
+    for row in data["projects"]:  # the PO stage of a lead is now called "Awaiting PO"
+        if row.get("stage") == "Purchase order (PO)":
+            row["stage"] = _AWAITING_PO
 
 
 _RENAMED_PEOPLE = {"Aqsa Naz": "Aqsa Niaz", "Mam Aqsa Naz": "Mam Aqsa Niaz"}
@@ -1251,7 +1254,7 @@ def _demo_leads() -> pd.DataFrame:
         due = date.fromordinal(received.toordinal() + rng.randint(10, 30))
         submitted = date.fromordinal(received.toordinal() + rng.randint(7, 20)) if status != "Preparing quote" else None
         submitted = None if status == _NO_BID else submitted
-        stage = (rng.choice(phase_1) if status == "Preparing quote" else _STAGE_TITLES["po"]
+        stage = (rng.choice(phase_1) if status == "Preparing quote" else _AWAITING_PO
                  if status == "Quoted · awaiting PO" else rng.choice(phase_2) if status not in ("Lost", _NO_BID)
                  else _PO_LOST if status == "Lost" else _NO_BID)
         rows.append({
@@ -1694,7 +1697,10 @@ assert [key for key, *_ in _LIFECYCLE] == _PHASE_1 + _PHASE_2
 _STAGE_TITLES = {key: title for key, title, *_ in _LIFECYCLE}
 _VISIT_STAGES = {"site_survey": "Before PO", "site_visits": "After PO"}  # both read the one list of visits
 _PO_LOST = "PO lost"
-_PROJECT_STAGES = [title for _, title, *_ in _LIFECYCLE] + ["Completed", _PO_LOST, _NO_BID]
+# Lead stages: the tracker stages in order, but between proposal submission and PO the lead is "Awaiting PO".
+_AWAITING_PO = "Awaiting PO"
+_LEAD_STAGE_NAMES = {"po": _AWAITING_PO}
+_PROJECT_STAGES = [_LEAD_STAGE_NAMES.get(key, title) for key, title, *_ in _LIFECYCLE] + ["Completed", _PO_LOST, _NO_BID]
 
 
 def _lifecycle(project_id: int) -> dict:
@@ -1756,7 +1762,7 @@ def _current_stage(project_id: int, statuses: dict) -> str:
     if _po_status(project_id) == "Lost":
         return _PO_LOST
     keys = _PHASE_2 if _po_received(project_id) else _PHASE_1
-    return next((_STAGE_TITLES[key] for key in keys if not _stage_settled(project_id, key, statuses[key])),
+    return next((_LEAD_STAGE_NAMES.get(key, _STAGE_TITLES[key]) for key in keys if not _stage_settled(project_id, key, statuses[key])),
                 "Completed")
 
 
