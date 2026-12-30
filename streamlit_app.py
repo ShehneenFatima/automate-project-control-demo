@@ -161,13 +161,13 @@ with st.sidebar:
         [
             "Dashboard",
             "Leads",
+            *(["Assign tasks"] if tasks.is_manager(st.session_state.user) else []),
             "Project Tracker",
             "Design & reviews",
             "BOQ",
             "Procurement",
             "Delivery & testing",
             "My tasks",
-            *(["Assign tasks"] if tasks.is_manager(st.session_state.user) else []),
         ],
         label_visibility="collapsed",
     )
