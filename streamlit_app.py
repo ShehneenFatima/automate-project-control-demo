@@ -7,6 +7,7 @@ import streamlit as st
 from streamlit.errors import StreamlitSecretNotFoundError
 
 import project_control
+import tasks
 
 st.set_page_config(page_title="Automate ProjectFlow", page_icon=":material/account_tree:", layout="wide")
 
@@ -144,7 +145,10 @@ project_control.sync()  # save this session's changes and load the latest entrie
 st.logo(str(LOGO.with_name("automate_logo_sidebar.png")), size="large")
 with st.sidebar:
     st.caption("ProjectFlow")
-    st.write(f"Logged in as **{st.session_state.user}**")
+    st.write(f"Logged in as **{tasks.display_name(st.session_state.user)}**")
+    open_tasks = tasks.open_count(st.session_state.user)
+    if open_tasks:
+        st.caption(f":material/assignment: {open_tasks} open task{'s' if open_tasks != 1 else ''} in **My tasks**")
     page = st.radio(
         "Workspace",
         [
@@ -155,6 +159,8 @@ with st.sidebar:
             "BOQ",
             "Procurement",
             "Delivery & testing",
+            "My tasks",
+            *(["Assign tasks"] if tasks.is_manager(st.session_state.user) else []),
         ],
         label_visibility="collapsed",
     )

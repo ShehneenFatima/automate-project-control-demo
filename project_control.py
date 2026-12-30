@@ -27,6 +27,7 @@ _INITIAL_DATA = {
     "expenses": [],
     "deliveries": [],
     "sourcing": [],
+    "tasks": [],
     "lifecycle": {},
     "activity": [],
 }
@@ -132,7 +133,7 @@ def _notify(message: str) -> None:
 # ---------------------------------------------------------------------------
 
 _LIST_COLLECTIONS = ["projects", "procurement", "transactions", "findings", "design_items", "boq", "expenses", "deliveries",
-                     "sourcing", "activity"]
+                     "sourcing", "tasks", "activity"]
 
 
 def _iter_attachments(value):
@@ -3649,3 +3650,9 @@ def render(view: str) -> None:
         _costs()
     elif view in ("Delivery & testing", "Inspection & delivery"):
         _delivery_testing()
+    elif view == "Assign tasks":
+        import tasks
+        tasks.assign_tasks_page()
+    elif view == "My tasks":
+        import tasks
+        tasks.my_tasks_page()
