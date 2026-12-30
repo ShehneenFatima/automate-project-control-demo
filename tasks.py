@@ -16,7 +16,8 @@ Who is who comes from the app's Streamlit secrets:
     murad = "Sir Murad"
     shehneen = "Shehneen Fatima"
 
-Without a managers list, any login containing "murad" is the manager.
+Without a managers list, any login containing "murad" is the manager. Logins in ADMINS
+(below) always see everything.
 """
 
 from __future__ import annotations
@@ -33,6 +34,7 @@ PRIORITIES = ["Low", "Normal", "High", "Urgent"]
 NOT_STARTED, IN_PROGRESS, COMPLETED = "Not started", "In progress", "Completed"
 STATUSES = [NOT_STARTED, IN_PROGRESS, COMPLETED]
 _PRIORITY_COLOR = {"Urgent": "red", "High": "orange", "Normal": "blue", "Low": "gray"}
+ADMINS = {"sf"}  # always see every page, including Assign tasks
 _PRIORITY_ORDER = {p: i for i, p in enumerate(reversed(PRIORITIES))}  # Urgent first
 
 
@@ -58,6 +60,8 @@ def display_name(user: str) -> str:
 def is_manager(user: str | None) -> bool:
     if not user:
         return False
+    if user in ADMINS:
+        return True
     managers = _secret("managers", None)
     if managers:
         return user in list(managers)
