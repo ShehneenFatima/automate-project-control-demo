@@ -9,6 +9,13 @@ from streamlit.errors import StreamlitSecretNotFoundError
 import project_control
 import tasks
 
+# After an update the server can keep an older copy of project_control in memory;
+# reload it if it does not know about tasks yet.
+if "tasks" not in project_control._INITIAL_DATA:
+    import importlib
+    importlib.reload(project_control)
+    importlib.reload(tasks)
+
 st.set_page_config(page_title="Automate ProjectFlow", page_icon=":material/account_tree:", layout="wide")
 
 LOGO = Path(__file__).parent / "assets" / "automate_logo.png"

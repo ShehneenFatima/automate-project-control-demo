@@ -73,7 +73,7 @@ def _current_user() -> str:
 # ---------------------------------------------------------------------------
 
 def _tasks() -> list[dict]:
-    return pc._data()["tasks"]
+    return pc._data().setdefault("tasks", [])
 
 
 def _task(task_id: str) -> dict | None:
