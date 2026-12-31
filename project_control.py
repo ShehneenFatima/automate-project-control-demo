@@ -2495,6 +2495,103 @@ def _remember_stage_panel(panel: str) -> None:
     _open_stages()[panel] = bool(st.session_state.get(panel))
 
 
+# Stage line on the Project Tracker: one dot per stage, coloured up to where the project is now.
+_STEP_COLORS = {"done": "#1f9d61", "current": "#257de0", "late": "#ec4647", "todo": "#c3cad5"}
+_STEPPER_CSS = """
+<style>
+.pf-stepper{font-family:inherit;overflow-x:auto;padding:4px 2px 2px}
+.pf-phases,.pf-steps{display:flex;min-width:980px}
+.pf-phase{font-size:11px;font-weight:600;color:#5b6575;text-transform:uppercase;letter-spacing:.04em;
+  padding:0 6px 6px;border-bottom:1px solid #e3e7ee;margin:0 4px 12px}
+.pf-steps{list-style:none;margin:0;padding:0}
+.pf-step{position:relative;flex:1 1 0;text-align:center;padding:0 2px;min-width:0}
+.pf-step::after{content:"";position:absolute;top:12px;left:50%;width:100%;height:3px;background:#dfe4eb;z-index:0}
+.pf-step:last-child::after{display:none}
+.pf-step.fill::after{background:#1f9d61}
+.pf-step.gap::after{background:repeating-linear-gradient(90deg,#c3cad5 0 6px,transparent 6px 10px)}
+.pf-dot{position:relative;z-index:1;box-sizing:border-box;width:26px;height:26px;border-radius:50%;margin:0 auto;
+  display:flex;align-items:center;justify-content:center;font-size:14px;font-weight:700;line-height:1;
+  background:#fff;border:3px solid #c3cad5;color:#fff}
+.pf-step.done .pf-dot{background:#1f9d61;border-color:#1f9d61}
+.pf-step.na .pf-dot{background:#fff;border:3px dashed #a9b2bf;color:#8a94a3}
+.pf-step.current .pf-dot{background:#257de0;border-color:#257de0;box-shadow:0 0 0 5px rgba(37,125,224,.22)}
+.pf-step.late .pf-dot{background:#ec4647;border-color:#ec4647;box-shadow:0 0 0 5px rgba(236,70,71,.2)}
+.pf-step.stopped .pf-dot{background:#6b7280;border-color:#6b7280}
+.pf-step.parallel .pf-dot{border-color:#257de0}
+.pf-lbl{display:block;margin-top:8px;font-size:11.5px;line-height:1.25;color:#3d4655;overflow-wrap:anywhere}
+.pf-step.todo .pf-lbl,.pf-step.na .pf-lbl{color:#8a94a3}
+.pf-step.current .pf-lbl{color:#1d63b8;font-weight:700}
+.pf-step.late .pf-lbl{color:#c8292a;font-weight:700}
+.pf-sub{display:block;margin-top:2px;font-size:10.5px;color:#8a94a3}
+.pf-step.current .pf-sub{color:#1d63b8}
+.pf-step.late .pf-sub{color:#c8292a}
+.pf-legend{display:flex;flex-wrap:wrap;gap:14px;margin-top:12px;font-size:11.5px;color:#5b6575}
+.pf-legend span{display:inline-flex;align-items:center;gap:5px}
+.pf-legend i{display:inline-block;width:11px;height:11px;border-radius:50%;box-sizing:border-box}
+</style>
+"""
+
+
+def _stage_stepper(pid: int, statuses: dict, current: str) -> None:
+    """A line of dots, one per stage: done (green), the current stage (blue, red when behind its plan),
+    not applicable (dashed) and still to come (grey). Hover a dot for its status and date."""
+    from html import escape
+
+    keys = _PHASE_1 + _PHASE_2
+    names = {k: _LEAD_STAGE_NAMES.get(k, _STAGE_TITLES[k]) for k in keys}
+    stopped_at = "inquiry" if current == _NO_BID else "po" if current == _PO_LOST else None
+    current_key = stopped_at or next((k for k in keys if names[k] == current), None)
+    reached = keys.index(current_key) if current_key else len(keys)  # "Completed": everything reached
+
+    items = []
+    for i, key in enumerate(keys):
+        status = statuses[key]
+        record = _lifecycle(pid).get(key, {})
+        when = record.get("date")
+        sub = when.strftime("%d %b") if when and status == "Done" else ""
+        if key == stopped_at:
+            state, mark, sub = "stopped", "✕", current
+        elif key == current_key:
+            delay = _stage_delay(pid, key)
+            state, mark = ("late", "!") if delay else ("current", "")
+            sub = f"{delay} days late" if delay else "Now"
+        elif status == "Not applicable":
+            state, mark = "na", "–"
+        elif _stage_settled(pid, key, status):
+            state, mark = "done", "✓"
+        elif status == "In progress":
+            state, mark = "parallel", ""
+            sub = "In progress"
+        else:
+            state, mark = "todo", ""
+        if stopped_at and i > reached:
+            state, mark, sub = "todo", "", ""
+        fill = "fill" if i < reached and not (stopped_at and i >= reached) else ""
+        tip = f"{i + 1}. {_STAGE_TITLES[key]}: {status}" + (f" · {when:%d %b %Y}" if when else "")
+        items.append(f'<li class="pf-step {state} {fill}" title="{escape(tip)}">'
+                     f'<span class="pf-dot">{mark}</span><span class="pf-lbl">{escape(names[key])}</span>'
+                     f'<span class="pf-sub">{escape(sub) or "&nbsp;"}</span></li>')
+
+    phase_1, phase_2 = len(_PHASE_1), len(_PHASE_2)
+    legend = "".join(
+        f'<span><i style="{style}"></i>{label}</span>' for style, label in [
+            (f"background:{_STEP_COLORS['done']}", "Done"),
+            (f"background:{_STEP_COLORS['current']}", "Current stage"),
+            (f"background:{_STEP_COLORS['late']}", "Current stage, behind schedule"),
+            (f"border:3px solid {_STEP_COLORS['current']}", "In progress alongside"),
+            ("border:2px dashed #a9b2bf", "Not applicable"),
+            (f"border:3px solid {_STEP_COLORS['todo']}", "To come"),
+        ])
+    st.html(
+        _STEPPER_CSS
+        + '<div class="pf-stepper">'
+        + f'<div class="pf-phases"><div class="pf-phase" style="flex:{phase_1}">Phase 1 · Inquiry to PO</div>'
+        + f'<div class="pf-phase" style="flex:{phase_2}">Phase 2 · Execution</div></div>'
+        + f'<ol class="pf-steps">{"".join(items)}</ol>'
+        + f'<div class="pf-legend">{legend}</div></div>'
+    )
+
+
 def _tracker() -> None:
     st.title("Project Tracker")
     st.write("Follow each inquiry from the first contact to delivery. Save each stage as it moves forward.")
@@ -2517,6 +2614,8 @@ def _tracker() -> None:
         mime="application/pdf", icon=":material/picture_as_pdf:", key=f"report_pdf_{pid}",
         help="Summary, schedule & Gantt chart, delays, sourcing, commercial, stages, delivery log and documents: "
              "as of today. Download it at any stage, or when the project is complete.")
+    with st.container(border=True):
+        _stage_stepper(pid, statuses, current)
     with st.expander("Summary", icon=":material/table_chart:"):
         _tracker_summary_table(pid, statuses)
 
