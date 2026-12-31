@@ -8,11 +8,17 @@ from streamlit.errors import StreamlitSecretNotFoundError
 
 import project_control
 import tasks
+import users
 
 # After an update the server can keep an older copy of project_control in memory;
 # reload it if it does not know about tasks yet.
 if "tasks" not in project_control._INITIAL_DATA:
     import importlib
+    importlib.reload(project_control)
+    importlib.reload(tasks)
+if not hasattr(project_control, "_can_see_project"):  # same for the user access rules
+    import importlib
+    importlib.reload(users)
     importlib.reload(project_control)
     importlib.reload(tasks)
 
@@ -86,7 +92,8 @@ def read_token(token: str) -> str | None:
     good = hmac.new(_signing_key(), f"{user}|{expires}".encode(), hashlib.sha256).hexdigest()
     if not hmac.compare_digest(sig, good) or int(expires) < time.time():
         return None
-    return user if user in configured_users() else None
+    user = user.lower()
+    return user if users.can_login(user) else None
 
 
 def set_cookie(value: str, max_age: int):
@@ -103,8 +110,12 @@ def logout():
 
 def check_login() -> bool:
     ss = st.session_state
+    users.refresh()  # latest users, roles and passwords from the database
     if ss.get("user"):
-        return True
+        if users.can_login(ss.user):
+            return True
+        ss.clear()  # deactivated or deleted while logged in
+        ss.logged_out = True
 
     if ss.get("logged_out"):
         set_cookie("", 0)  # delete the cookie in the browser
@@ -114,14 +125,13 @@ def check_login() -> bool:
             ss.user = user
             return True
 
-    users = configured_users()
     st.space("large")
     with st.container(horizontal_alignment="center"):
         with st.container(width=420, border=True):
             st.image(str(LOGO), width=220)
             st.subheader("ProjectFlow")
             st.caption("Inquiry-to-delivery project control")
-            if not users:
+            if not users.any_logins():
                 st.error("Login is not configured. Add authorized accounts under [users] in Streamlit Secrets.")
                 return False
             with st.form("login", border=False):
@@ -129,9 +139,9 @@ def check_login() -> bool:
                 password = st.text_input("Password", type="password")
                 submitted = st.form_submit_button("Login", type="primary", width="stretch")
             if submitted:
-                expected = users.get(username.strip())
-                if expected and hmac.compare_digest(password, str(expected)):
-                    ss.user = username.strip()
+                user = users.check_password(username, password)
+                if user:
+                    ss.user = user
                     ss.pop("logged_out", None)
                     ss.new_login = True
                     st.rerun()
@@ -152,27 +162,20 @@ project_control.sync()  # save this session's changes and load the latest entrie
 st.logo(str(LOGO.with_name("automate_logo_sidebar.png")), size="large")
 with st.sidebar:
     st.caption("ProjectFlow")
-    st.write(f"Logged in as **{tasks.display_name(st.session_state.user)}**")
+    me = st.session_state.user
+    st.write(f"Logged in as **{users.display_name(me)}**")
+    st.caption(f"{'Admin' if users.is_admin(me) else 'Employee'} · login `{me}`")
     open_tasks = tasks.open_count(st.session_state.user)
     if open_tasks:
         st.caption(f":material/assignment: {open_tasks} open task{'s' if open_tasks != 1 else ''} in **My tasks**")
-    page = st.radio(
-        "Workspace",
-        [
-            "Dashboard",
-            "Leads",
-            *(["Assign tasks"] if tasks.is_manager(st.session_state.user) else []),
-            "Project Tracker",
-            "Design & reviews",
-            "BOQ",
-            "Procurement",
-            "Delivery & testing",
-            "My tasks",
-        ],
-        label_visibility="collapsed",
-    )
+    page = st.radio("Workspace", users.pages(me), label_visibility="collapsed")
     st.divider()
-    project_control.backup_controls()
+    if users.is_admin(me):
+        project_control.backup_controls()
+    users.change_password_box()
     st.button("Logout", on_click=logout)
 
-project_control.render(page)
+if page == "Users":
+    users.users_page()
+elif users.can_open(me, page):
+    project_control.render(page)

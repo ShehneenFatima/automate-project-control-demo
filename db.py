@@ -152,3 +152,10 @@ def read_attachment(attachment_id: str, eng: Engine | None = None) -> bytes:
 def delete_attachment(attachment_id: str) -> None:
     with engine().begin() as conn:
         conn.execute(delete(attachments).where(attachments.c.id == attachment_id))
+
+
+def load_collection(collection: str) -> list[tuple[str, str]]:
+    """(key, data) of every entry in one collection."""
+    with engine().connect() as conn:
+        result = conn.execute(select(records.c.key, records.c.data).where(records.c.collection == collection))
+        return [tuple(row) for row in result]

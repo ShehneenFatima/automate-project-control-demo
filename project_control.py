@@ -15,6 +15,7 @@ import pandas as pd
 import streamlit as st
 
 import db
+import users
 
 
 _INITIAL_DATA = {
@@ -169,12 +170,27 @@ def _record_rows(data: dict) -> dict:
     return rows
 
 
+_OWNED_COLLECTIONS = ["projects", "design_items", "boq", "expenses", "deliveries", "sourcing", "tasks"]
+
+
+def _stamp_new_rows(data: dict, snapshot: dict) -> None:
+    """Remember who entered each new entry: only they (or an admin) may edit or delete it."""
+    me = st.session_state.get("user")
+    if not me:
+        return
+    for collection in _OWNED_COLLECTIONS:
+        for row in data.get(collection, []):
+            if not row.get("created_by") and (collection, str(row.get("id"))) not in snapshot:
+                row["created_by"] = me
+
+
 def _save_changes() -> None:
     data = st.session_state.get("projectflow_demo_data")
     if data is None:
         return
-    rows = _record_rows(data)
     snapshot = st.session_state.get("projectflow_snapshot", {})
+    _stamp_new_rows(data, snapshot)
+    rows = _record_rows(data)
     changed = {key: value for key, value in rows.items() if snapshot.get(key) != value}
     removed = set(snapshot) - set(rows)
     if changed or removed:
@@ -366,7 +382,8 @@ def sync() -> bool:
 
 
 def _saved_projects() -> list[dict]:
-    return [row for row in _data()["projects"] if row.get("saved")]
+    """Saved leads the current user may see (admins: all)."""
+    return [row for row in _data()["projects"] if row.get("saved") and _can_see_project(row)]
 
 
 def _project_picker(label: str, key: str, current: str = "") -> str:
@@ -419,6 +436,7 @@ def _add_project_row() -> None:
             "health": _HEALTH_OPTIONS[0],
             "comments": {},
             "saved": False,
+            "created_by": _me() or "",
         }
     )
 
@@ -439,6 +457,10 @@ def _clear_row_widgets(project_id: int) -> None:
 
 
 def _start_edit(project_id: int) -> None:
+    row = _project_row(project_id)
+    if row is None or not _owns_project(row):
+        st.session_state.projectflow_error = "Only the person who entered this lead, or an admin, can edit it."
+        return
     _clear_row_widgets(project_id)
     _editing().add(project_id)
 
@@ -472,7 +494,7 @@ def _draft_values(project_id: int) -> dict:
 
 def _save_project_row(project_id: int) -> None:
     row = next((r for r in _data()["projects"] if r["id"] == project_id), None)
-    if row is None:
+    if row is None or not _owns_project(row):
         return
     draft = _draft_values(project_id)
     missing = [field for field in ("project", "customer", "stage") if not draft[field]]
@@ -535,6 +557,60 @@ def _current_user() -> str:
     return str(st.session_state.get("user") or "unknown user")
 
 
+# ---------------------------------------------------------------------------
+# Access: admins see and change everything. Employees see the leads they entered, sent or are the
+# engineer on, and change only what they entered (older entries without an author: the lead's sender).
+# ---------------------------------------------------------------------------
+
+def _me() -> str | None:
+    return st.session_state.get("user")
+
+
+def _admin() -> bool:
+    me = _me()
+    return not me or users.is_admin(me)  # no login at all (local tools): full access
+
+
+def _project_row(project_id) -> dict | None:
+    return next((r for r in _data()["projects"] if r["id"] == project_id), None)
+
+
+def _owns_project(row: dict) -> bool:
+    if _admin():
+        return True
+    owner = row.get("created_by")
+    return owner == _me() if owner else users.matches(row.get("lead_by"), _me())
+
+
+def _can_see_project(row: dict) -> bool:
+    if _admin():
+        return True
+    me = _me()
+    return (row.get("created_by") == me or users.matches(row.get("lead_by"), me)
+            or users.matches(row.get("assigned_to"), me))
+
+
+def _can_change(entry: dict | None, project_id=None) -> bool:
+    """May the current user edit or delete this entry (BOQ line, expense, visit, ...)?"""
+    if _admin():
+        return True
+    owner = (entry or {}).get("created_by")
+    if owner:
+        return owner == _me()
+    row = _project_row(project_id if project_id is not None else (entry or {}).get("project_id"))
+    return bool(row) and _owns_project(row)
+
+
+def _can_change_file(file: dict) -> bool:
+    return _admin() or file.get("by") == _me()
+
+
+def _owner_note(entry: dict) -> str:
+    owner = entry.get("created_by")
+    who = users.display_name(owner) if owner else "the person who entered it"
+    return f"Entered by {who}. Only they or an admin can change it."
+
+
 def _assign(row: dict, engineer: str) -> bool:
     """Assign (or unassign) an engineer, keeping who did it and when, for accountability."""
     engineer = (engineer or "").strip()
@@ -561,7 +637,7 @@ def _assignment_note(row: dict) -> str:
 def _delete_project(project_id: int) -> None:
     projects = _data()["projects"]
     row = next((r for r in projects if r["id"] == project_id), None)
-    if row is None:
+    if row is None or not _owns_project(row):
         return
     projects.remove(row)
     for file in row.get("documents") or []:
@@ -694,10 +770,15 @@ def _project_view_row(row: dict) -> None:
     with cols[10].container(horizontal=True, gap="small"):
         _comments_popover(row, editing=False)
         _documents_button(row)
-        st.button("", icon=":material/edit:", key=f"project_{pid}_edit", help="Edit this project",
-                  on_click=_start_edit, args=(pid,))
-        st.button("", icon=":material/delete:", key=f"project_{pid}_delete", help="Delete this project",
-                  on_click=_delete_project, args=(pid,))
+        if _owns_project(row):
+            st.button("", icon=":material/edit:", key=f"project_{pid}_edit", help="Edit this project",
+                      on_click=_start_edit, args=(pid,))
+            st.button("", icon=":material/delete:", key=f"project_{pid}_delete", help="Delete this project",
+                      on_click=_delete_project, args=(pid,))
+        else:
+            st.button("", icon=":material/lock:", key=f"project_{pid}_locked", disabled=True,
+                      help=_owner_note(row) if row.get("created_by") else
+                      f"Sent by {row.get('lead_by') or 'someone else'}. Only they or an admin can edit it.")
 
 
 def _project_edit_row(row: dict, project_names: list, customers: list, natures: list, stages: list,
@@ -746,7 +827,9 @@ def _project_edit_row(row: dict, project_names: list, customers: list, natures: 
 
 
 def _project_editor_rows() -> None:
-    projects = _data()["projects"]
+    me = _me()
+    projects = [r for r in _data()["projects"]
+                if (_can_see_project(r) if r["saved"] else r.get("created_by") in (None, "", me))]
     saved = [r for r in projects if r["saved"]]
     project_names = sorted({r["project"] for r in saved if r["project"]})
     customers = _merged_options(sorted(_PAKISTAN_CLIENTS), {r["customer"] for r in saved})
@@ -1487,6 +1570,9 @@ def _projects() -> None:
             )
     st.write("Every inquiry and tender from first contact to delivery: who sent it, the assigned engineer, "
              "stage and health. Upload tender documents with the 📂 button.")
+    if not _admin():
+        st.caption(":material/visibility: You see the leads you entered, sent, or are the engineer on. "
+                   "You can edit and delete the leads you entered.")
     _project_editor_rows()
     st.caption("Click the edit button to change a lead. In edit mode, pick from each dropdown or type a new "
                "value, add comments with the comment button, then click save.")
@@ -1644,6 +1730,8 @@ def _attachment_list(files: list, key: str, preview: bool = True) -> None:
             if preview and _previewable(file):
                 if st.button("Preview", icon=":material/visibility:", key=f"{wkey}_preview"):
                     _preview_attachment(file["name"], file["type"], fetch())
+            if not _can_change_file(file):
+                continue
             with st.popover("More", icon=":material/more_vert:", key=f"{wkey}_more"):
                 st.text_input("Rename file", value=file["name"], key=f"{wkey}_name")
                 st.button("Save name", icon=":material/edit:", key=f"{wkey}_rename",
@@ -2019,6 +2107,9 @@ def _costs() -> None:
                     cols[3].write(row.get("paid_to") or "—")
                     cols[4].write(f"**{_money(row['amount'])}**")
                     cols[5].write(str(len(row.get("attachments", []))) if row.get("attachments") else "—")
+                    if not _can_change(row, pid):
+                        cols[6].markdown(":gray[:material/lock:]", help=_owner_note(row))
+                        continue
                     if cols[6].button("", icon=":material/edit:", help="Edit this expense", type="tertiary",
                                       key=f"expense_edit_{row['id']}"):
                         _edit_expense(row["id"])
@@ -2262,11 +2353,14 @@ def _site_visit_card(project: dict, visits: list, visit: dict, number: int) -> N
                 with st.container(width="stretch"):
                     st.markdown(f"**Visit {number} · {when_text}** · {visit.get('by', '')}  \n{visit.get('purpose', '')}"
                                 + (f"  \n:gray[{visit['notes']}]" if visit.get("notes") else ""))
-                st.button("Edit", icon=":material/edit:", key=f"{form}_edit", on_click=editing.add, args=(vid,))
-                with st.popover("Delete", icon=":material/delete:", key=f"{form}_delete"):
-                    st.write(f"Delete **visit {number}** and its attachments? This can't be undone.")
-                    st.button("Yes, delete", type="primary", icon=":material/delete:", key=f"{form}_confirm",
-                              on_click=_delete_site_visit, args=(visits, vid))
+                if _can_change(visit, project["id"]):
+                    st.button("Edit", icon=":material/edit:", key=f"{form}_edit", on_click=editing.add, args=(vid,))
+                    with st.popover("Delete", icon=":material/delete:", key=f"{form}_delete"):
+                        st.write(f"Delete **visit {number}** and its attachments? This can't be undone.")
+                        st.button("Yes, delete", type="primary", icon=":material/delete:", key=f"{form}_confirm",
+                                  on_click=_delete_site_visit, args=(visits, vid))
+                else:
+                    st.markdown(":gray[:material/lock:]", help=_owner_note(visit), width="content")
             if files:
                 engine = db.engine()
                 with st.container(horizontal=True, gap="small"):
@@ -2385,7 +2479,7 @@ def _site_visits(project: dict, key: str = "site_visits") -> None:
             st.error("Enter who visited and the purpose of the visit.")
             return
         visits.append({"id": uuid.uuid4().hex, "date": when, "by": by, "purpose": purpose, "notes": notes,
-                       "phase": phase, "attachments": _files_from_upload(uploads)})
+                       "phase": phase, "attachments": _files_from_upload(uploads), "created_by": _me() or ""})
         adding.discard((pid, key))
         _visits_started(pid)
         _reset_form(form)
@@ -2678,8 +2772,11 @@ def _sourcing_dialog(project_id: int, line_id: str | None) -> None:
                 st.error("Enter the exchange rate.")
                 return
             if line:
+                author = line.get("created_by")
                 line.clear()
                 line.update(id=line_id, **draft)
+                if author:
+                    line["created_by"] = author
             else:
                 lines.append({"id": uuid.uuid4().hex, **draft})
             _reset_form(group)
@@ -2715,7 +2812,9 @@ def _sourcing_panel(project: dict) -> None:
                                    if line.get("origin") == "Import" else "")
                                 + (f" · {line['lead_weeks']:g} weeks" if line.get("lead_weeks") else "")
                                 + f"] · landed **{_money(f['landed'])}**")
-                if st.button("", icon=":material/edit:", key=f"sourcing_edit_{line['id']}", help="Edit / delete"):
+                if not _can_change(line, pid):
+                    st.markdown(":gray[:material/lock:]", help=_owner_note(line), width="content")
+                elif st.button("", icon=":material/edit:", key=f"sourcing_edit_{line['id']}", help="Edit / delete"):
                     _sourcing_dialog(pid, line["id"])
     else:
         st.caption("No vendor quotations yet. Add each item to source: local, or imported with freight, "
@@ -3061,12 +3160,16 @@ def _design() -> None:
             with st.container(horizontal=True, vertical_alignment="center"):
                 with st.container(width="stretch"):
                     st.markdown(f"**{item['name']}** · {item['discipline']} · :blue-badge[{item['status']}]")
-                if st.button("Edit", icon=":material/edit:", key=f"design_edit_{item['id']}"):
-                    _edit_design_item(item["id"])
-                with st.popover("Delete", icon=":material/delete:", key=f"design_delete_{item['id']}"):
-                    st.write(f"Delete **{item['name']}** and its drawings? This can't be undone.")
-                    st.button("Yes, delete", type="primary", icon=":material/delete:",
-                              key=f"design_confirm_{item['id']}", on_click=_delete_design_item, args=(item["id"],))
+                if not _can_change(item, pid):
+                    st.markdown(":gray[:material/lock:]", help=_owner_note(item), width="content")
+                else:
+                    if st.button("Edit", icon=":material/edit:", key=f"design_edit_{item['id']}"):
+                        _edit_design_item(item["id"])
+                    with st.popover("Delete", icon=":material/delete:", key=f"design_delete_{item['id']}"):
+                        st.write(f"Delete **{item['name']}** and its drawings? This can't be undone.")
+                        st.button("Yes, delete", type="primary", icon=":material/delete:",
+                                  key=f"design_confirm_{item['id']}", on_click=_delete_design_item,
+                                  args=(item["id"],))
             details = [f"Lead: **{item['lead']}**"]
             if item["revision"]:
                 details.append(f"Drawing / rev: **{item['revision']}**")
@@ -3187,6 +3290,9 @@ def _boq() -> None:
             cols[3].write(line["unit"])
             cols[4].write(_money(line["rate"]))
             cols[5].write(f"**{_money(line['qty'] * line['rate'])}**")
+            if not _can_change(line, line.get("project_id")):
+                cols[6].markdown(":gray[:material/lock:]", help=_owner_note(line))
+                continue
             if cols[6].button("", icon=":material/edit:", help="Edit this line", type="tertiary",
                               key=f"boq_edit_{line['id']}"):
                 _edit_boq_line(line["id"])
@@ -3435,12 +3541,16 @@ def _delivery_testing() -> None:
                     if row.get("notes"):
                         lines.append(f":gray[{row['notes']}]")
                     st.markdown("  \n".join(lines))
-                if st.button("Edit", icon=":material/edit:", key=f"delivery_edit_{row['id']}"):
-                    _edit_delivery(row["id"])
-                with st.popover("Delete", icon=":material/delete:", key=f"delivery_delete_{row['id']}"):
-                    st.write(f"Delete **{row['activity']}** ({when}) and its files? This can't be undone.")
-                    st.button("Yes, delete", type="primary", icon=":material/delete:",
-                              key=f"delivery_confirm_{row['id']}", on_click=_delete_delivery, args=(row["id"],))
+                if not _can_change(row, row.get("project_id")):
+                    st.markdown(":gray[:material/lock:]", help=_owner_note(row), width="content")
+                else:
+                    if st.button("Edit", icon=":material/edit:", key=f"delivery_edit_{row['id']}"):
+                        _edit_delivery(row["id"])
+                    with st.popover("Delete", icon=":material/delete:", key=f"delivery_delete_{row['id']}"):
+                        st.write(f"Delete **{row['activity']}** ({when}) and its files? This can't be undone.")
+                        st.button("Yes, delete", type="primary", icon=":material/delete:",
+                                  key=f"delivery_confirm_{row['id']}", on_click=_delete_delivery,
+                                  args=(row["id"],))
             _attachment_list(row.get("attachments", []), f"delivery_{row['id']}")
 
     form = f"delivery_{pid}"

@@ -4,20 +4,7 @@ The manager (Sir Murad) assigns any task to an employee on the "Assign tasks" pa
 employee sees the tasks assigned to them on "My tasks" and marks them started or complete.
 Both pages read the same saved task, so the manager sees progress as soon as it is updated.
 
-Who is who comes from the app's Streamlit secrets:
-
-    [users]                 # login name = password (already there)
-    murad = "..."
-    shehneen = "..."
-
-    managers = ["murad"]    # optional: logins that see "Assign tasks"
-
-    [names]                 # optional: full names shown instead of login names
-    murad = "Sir Murad"
-    shehneen = "Shehneen Fatima"
-
-Without a managers list, any login containing "murad" is the manager. Logins in ADMINS
-(below) always see everything.
+Who can assign tasks, and to whom, comes from the Users page (users.py).
 """
 
 from __future__ import annotations
@@ -29,43 +16,30 @@ import pandas as pd
 import streamlit as st
 
 import project_control as pc
+import users
 
 PRIORITIES = ["Low", "Normal", "High", "Urgent"]
 NOT_STARTED, IN_PROGRESS, COMPLETED = "Not started", "In progress", "Completed"
 STATUSES = [NOT_STARTED, IN_PROGRESS, COMPLETED]
 _PRIORITY_COLOR = {"Urgent": "red", "High": "orange", "Normal": "blue", "Low": "gray"}
-ADMINS = {"sf"}  # always see every page, including Assign tasks
 _PRIORITY_ORDER = {p: i for i, p in enumerate(reversed(PRIORITIES))}  # Urgent first
 
 
 # ---------------------------------------------------------------------------
-# People and roles
+# People and roles (kept on the Users page; see users.py)
 # ---------------------------------------------------------------------------
 
-def _secret(key: str, default):
-    try:
-        return st.secrets.get(key, default)
-    except Exception:  # no secrets file (local runs)
-        return default
-
-
 def logins() -> list[str]:
-    return list(_secret("users", {}))
+    return users.people()
 
 
 def display_name(user: str) -> str:
-    return str(_secret("names", {}).get(user, user))
+    return users.display_name(user)
 
 
 def is_manager(user: str | None) -> bool:
-    if not user:
-        return False
-    if user in ADMINS:
-        return True
-    managers = _secret("managers", None)
-    if managers:
-        return user in list(managers)
-    return "murad" in user.lower()
+    """Admins, or anyone given the Assign tasks page on the Users page."""
+    return bool(user) and users.can_open(user, "Assign tasks")
 
 
 def _current_user() -> str:
