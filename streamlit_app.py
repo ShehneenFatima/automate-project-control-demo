@@ -16,8 +16,9 @@ if "tasks" not in project_control._INITIAL_DATA:
     import importlib
     importlib.reload(project_control)
     importlib.reload(tasks)
-if not hasattr(project_control, "_can_see_project"):  # same for the user access rules
-    import importlib
+if not hasattr(project_control, "_can_see_project") or not hasattr(users.db, "load_collection"):
+    import importlib  # same for the user access rules and the database helpers they need
+    importlib.reload(users.db)
     importlib.reload(users)
     importlib.reload(project_control)
     importlib.reload(tasks)

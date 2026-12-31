@@ -45,6 +45,8 @@ DEFAULT_USERS = [
     ("daud", "Daud Muneer", EMPLOYEE),
     ("zamna", "Zamna Rehman Khan", EMPLOYEE),
 ]
+# Always admin, whatever the database says: can't be demoted, blocked or deleted.
+PERMANENT_ADMINS = {"sf"}
 _SEED_MARK = "users_seeded_2026_12"
 _COLLECTION = "users"
 _ITERATIONS = 200_000
@@ -86,8 +88,9 @@ def refresh() -> dict:
     try:
         _seed()
         registry = {key: json.loads(text) for key, text in db.load_collection(_COLLECTION)}
-    except Exception:  # database unreachable: fall back to the secrets logins only
-        registry = st.session_state.get("pf_users", {})
+    except Exception as error:  # database unreachable: keep the last list, or the default people and roles
+        st.session_state.pf_users_error = str(error)
+        registry = st.session_state.get("pf_users") or {u: _new_user(u, n, r) for u, n, r in DEFAULT_USERS}
     st.session_state.pf_users = registry
     return registry
 
@@ -136,6 +139,8 @@ def check_password(username: str, password: str) -> str | None:
 
 def can_login(username: str) -> bool:
     """Still allowed in (for a remembered login): known and not deactivated."""
+    if username in PERMANENT_ADMINS and username in {k.lower() for k in _secret_users()}:
+        return True
     user = get(username)
     if user is not None:
         return user.get("active", True)
@@ -151,6 +156,8 @@ def any_logins() -> bool:
 # ---------------------------------------------------------------------------
 
 def is_admin(username: str | None) -> bool:
+    if (username or "").lower() in PERMANENT_ADMINS:
+        return True
     user = get(username)
     return bool(user and user.get("role") == ADMIN and user.get("active", True))
 
@@ -240,15 +247,16 @@ def _edit_user(username: str) -> None:
     if not user:
         return
     me = st.session_state.get("user")
+    locked = username == me or username in PERMANENT_ADMINS  # can't lock yourself or sf out
     with st.form(f"edit_user_{username}", border=True):
         st.markdown(f"**{user['name']}** · login `{username}`")
         name = st.text_input("Full name", value=user["name"])
         left, right = st.columns(2)
         with left:
             role = st.segmented_control("Role", ROLES, default=user.get("role", EMPLOYEE), required=True,
-                                        disabled=username == me, help="You can't change your own role")
+                                        disabled=locked, help="You can't change your own role, or sf's")
         with right:
-            active = st.toggle("Can log in", value=user.get("active", True), disabled=username == me)
+            active = st.toggle("Can log in", value=user.get("active", True), disabled=locked)
         chosen = st.multiselect("Pages (employees)", PAGES, default=[p for p in PAGES if p in
                                 (user.get("pages") or EMPLOYEE_DEFAULT_PAGES)],
                                 help="Admins always see every page.")
@@ -258,6 +266,8 @@ def _edit_user(username: str) -> None:
         if password and len(password) < 6:
             st.error("The password needs at least 6 characters.")
             return
+        if locked:
+            role, active = user.get("role", ADMIN), True
         user.update(name=name.strip() or user["name"], role=role, active=active,
                     pages=None if set(chosen) == set(EMPLOYEE_DEFAULT_PAGES) else chosen)
         if password:
@@ -266,7 +276,7 @@ def _edit_user(username: str) -> None:
         refresh()
         st.session_state.users_notice = f"{user['name']} saved." + (" New password set." if password else "")
         st.rerun()
-    if username != me:
+    if not locked:
         with st.popover("Delete user", icon=":material/person_remove:"):
             st.write(f"Delete **{user['name']}**? Their entries stay; they just can't log in. "
                      "To pause access instead, switch off **Can log in**.")
@@ -283,6 +293,9 @@ def users_page() -> None:
         st.error("Only admins can manage users.")
         return
     registry = refresh()
+    db_error = st.session_state.pop("pf_users_error", None)
+    if db_error:
+        st.error(f"Could not load users from the database, so changes here can't be saved right now. {db_error[:200]}")
     title_col, action_col = st.columns([5, 1], vertical_alignment="center")
     with title_col:
         st.title("Users")
