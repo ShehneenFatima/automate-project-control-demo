@@ -3376,6 +3376,19 @@ def project_report_data(project: dict) -> dict:
                 ("Remarks", t.get("remarks", ""))] if value not in ("", None, "-")],
             "punch": [[p.get("item", ""), p.get("responsible", ""), fmt(_days(p.get("target"))), p.get("status", ""),
                        fmt(_days(p.get("closed_on")))] for p in t.get("punch", [])]})
+    handover_rec = life.get("delivery", {})
+    client_fb = handover_rec.get("client_feedback") or {}
+    handover = [(label, value) for label, value in [
+        ("Handover date", fmt(_days(handover_rec.get("date")))), ("Client acceptance", handover_rec.get("acceptance", "")),
+        ("DC no.", handover_rec.get("dc_number", "")), ("Received by", handover_rec.get("received_by", "")),
+        ("Signed confirmation", "Received" if handover_rec.get("confirmation_signed") else ""),
+        ("Warranty until", fmt(_days(handover_rec.get("warranty_until")))),
+        ("Client rating", f"{_average_rating(client_fb):g} / 5" if _average_rating(client_fb) else ""),
+        ("Recommends us", client_fb.get("recommend") or ""),
+        *[(c, f"{(client_fb.get('ratings') or {}).get(c)} / 5") for c in _FEEDBACK_CRITERIA
+          if (client_fb.get("ratings") or {}).get(c)],
+        ("What we did well", client_fb.get("good", "")), ("What we can improve", client_fb.get("improve", ""))]
+        if value not in ("", None, "-")]
     deliveries = [[fmt(r.get("date")), r["activity"], r["result"], r.get("done_by", ""), r.get("description", "")]
                   for r in sorted(_deliveries(pid), key=lambda r: r.get("date") or date.min)]
     documents = [[f["name"], "Lead documents", fmt(f.get("uploaded")), f.get("by", "")]
@@ -3405,7 +3418,7 @@ def project_report_data(project: dict) -> dict:
         "delay_days": delay, "delay_note": delay_note, "schedule": schedule, "commercial": commercial,
         "sourcing": sourcing, "sourcing_totals": sourcing_totals, "feedback": feedback, "stages": stages,
         "deliveries": deliveries, "documents": documents, "feedback_log": feedback_log,
-        "tests": tests,
+        "tests": tests, "handover": handover,
     }
 
 
@@ -3956,6 +3969,208 @@ def _test_card(pid: int, kind: str) -> None:
         _attachment_list(test.get("attachments", []), f"test_{pid}_{kind}")
 
 
+# ---------------------------------------------------------------------------
+# Handover: the client's delivery / acceptance confirmation (signed document) and the client's feedback
+# after delivery. Both live on the Delivery stage (handover fields and "client_feedback").
+# ---------------------------------------------------------------------------
+
+_ACCEPTANCE = ["Pending", "Accepted", "Accepted with remarks", "Rejected"]
+_ACCEPTANCE_BADGES = {"Pending": "gray", "Accepted": "green", "Accepted with remarks": "orange", "Rejected": "red"}
+_FEEDBACK_CRITERIA = ["Quality of work", "Timely delivery", "Communication & coordination",
+                      "Technical competence of the team", "Documentation & training", "Overall satisfaction"]
+_RECOMMEND = ["Yes", "Maybe", "No"]
+
+
+def _stars(score) -> str:
+    return "★" * int(score) + "☆" * (5 - int(score)) if score else "—"
+
+
+def _average_rating(feedback: dict) -> float | None:
+    scores = [v for v in (feedback.get("ratings") or {}).values() if v]
+    return round(sum(scores) / len(scores), 1) if scores else None
+
+
+def client_document_data(project: dict) -> dict:
+    """What the printable certificate and feedback form are pre-filled with."""
+    pid = project["id"]
+    life = _lifecycle(pid)
+    po, handover = life.get("po", {}), life.get("delivery", {})
+    fmt = lambda d: d.strftime("%d %b %Y") if d else ""
+    tests = []
+    for kind, (short, name, *_rest) in _TESTS.items():
+        t = handover.get(kind) or {}
+        if t:
+            tests.append([f"{short} · {name}", fmt(t.get("actual") or t.get("planned")), t.get("result", ""),
+                          t.get("witness", "")])
+    warranty = handover.get("warranty_months")
+    return {"project": project["project"], "customer": project["customer"], "po_number": po.get("po_number", ""),
+            "po_date": fmt(po.get("date")) if _po_received(pid) else "", "handover_date": fmt(handover.get("date")),
+            "dc_number": handover.get("dc_number", ""), "scope": handover.get("scope", ""),
+            "warranty": (f"{warranty:g} months" + (f" (until {fmt(handover.get('warranty_until'))})"
+                                                   if handover.get("warranty_until") else "")) if warranty else "",
+            "tests": tests, "criteria": _FEEDBACK_CRITERIA, "generated": date.today().strftime("%d %b %Y")}
+
+
+def _client_pdf(project_id: int, which: str) -> bytes:
+    import report
+    data = client_document_data(_project_row(project_id))
+    return report.build_certificate(data) if which == "certificate" else report.build_feedback_form(data)
+
+
+@st.dialog("Delivery confirmation & handover", width="large")
+def _handover_dialog(pid: int) -> None:
+    record = _stage(pid, "delivery")
+    with st.form(f"handover_{pid}", border=False):
+        cols = st.columns(3)
+        handed = cols[0].date_input("Handover date", value=record.get("date"), format="DD/MM/YYYY")
+        dc = cols[1].text_input("Delivery challan / DC no.", value=record.get("dc_number", ""))
+        acceptance = cols[2].selectbox("Client acceptance", _ACCEPTANCE,
+                                       index=_index_of(_ACCEPTANCE, record.get("acceptance"), 0))
+        cols = st.columns(3)
+        by = cols[0].text_input("Handed over by (our team)", value=record.get("person", ""))
+        received = cols[1].text_input("Received by (client)", value=record.get("received_by", ""))
+        designation = cols[2].text_input("Designation", value=record.get("receiver_designation", ""))
+        scope = st.text_area("Scope delivered", value=record.get("scope", ""), height=80,
+                             placeholder="e.g. 1 x MCC panel, PLC & SCADA system, installation, commissioning, "
+                                         "as-built drawings and O&M manuals")
+        cols = st.columns(3)
+        warranty = cols[0].number_input("Warranty (months)", min_value=0.0, step=1.0,
+                                        value=float(record.get("warranty_months") or 12))
+        confirmed = cols[1].toggle("Signed confirmation received", value=bool(record.get("confirmation_signed")))
+        remarks = st.text_area("Client remarks / open points", value=record.get("handover_remarks", ""), height=80)
+        uploads = st.file_uploader("Attach the signed confirmation (delivery challan, acceptance / completion "
+                                   "certificate)", accept_multiple_files=True)
+        saved = st.form_submit_button("Save", type="primary", icon=":material/save:")
+    if not saved:
+        return
+    until = None
+    if handed and warranty:
+        months = int(warranty)
+        year, month = handed.year + (handed.month - 1 + months) // 12, (handed.month - 1 + months) % 12 + 1
+        until = date(year, month, min(handed.day, 28))
+    record.update(date=handed, dc_number=dc.strip(), acceptance=acceptance, person=by.strip(),
+                  received_by=received.strip(), receiver_designation=designation.strip(), scope=scope.strip(),
+                  warranty_months=warranty, warranty_until=until, confirmation_signed=confirmed,
+                  handover_remarks=remarks.strip())
+    record.setdefault("confirmation_files", []).extend(_files_from_upload(uploads))
+    if acceptance in ("Accepted", "Accepted with remarks") and handed and record.get("status") not in _CLOSED:
+        record["status"] = "Done"  # handed over and accepted: the project is complete
+    _sync_project_progress(pid)
+    project = _project_row(pid) or {}
+    _notify(f"{project.get('project', '')} · handover · {acceptance.lower()}")
+
+
+@st.dialog("Client feedback after delivery", width="large")
+def _client_feedback_dialog(pid: int) -> None:
+    feedback = _stage(pid, "delivery").get("client_feedback") or {}
+    ratings = feedback.get("ratings") or {}
+    with st.form(f"client_feedback_{pid}", border=False):
+        cols = st.columns(3)
+        when = cols[0].date_input("Date", value=feedback.get("date") or date.today(), format="DD/MM/YYYY")
+        given_by = cols[1].text_input("Given by (client)", value=feedback.get("given_by", ""))
+        designation = cols[2].text_input("Designation", value=feedback.get("designation", ""))
+        st.markdown("**Ratings** · 1 star = very poor, 5 stars = excellent")
+        new_ratings = {}
+        cols = st.columns(2)
+        for i, criterion in enumerate(_FEEDBACK_CRITERIA):
+            with cols[i % 2]:
+                st.caption(criterion)
+                stars = st.feedback("stars", key=f"cf_{pid}_{i}",
+                                    default=(ratings.get(criterion) - 1) if ratings.get(criterion) else None)
+                new_ratings[criterion] = stars + 1 if stars is not None else None
+        recommend = st.segmented_control("Would they recommend us?", _RECOMMEND, default=feedback.get("recommend"))
+        good = st.text_area("What we did well", value=feedback.get("good", ""), height=70)
+        improve = st.text_area("What we can improve / complaints", value=feedback.get("improve", ""), height=70)
+        uploads = st.file_uploader("Attach the filled / signed feedback form", accept_multiple_files=True)
+        saved = st.form_submit_button("Save feedback", type="primary", icon=":material/save:")
+    if not saved:
+        return
+    record = _stage(pid, "delivery")
+    files = (record.get("client_feedback") or {}).get("attachments", [])
+    record["client_feedback"] = {"date": when, "given_by": given_by.strip(), "designation": designation.strip(),
+                                 "ratings": new_ratings, "recommend": recommend, "good": good.strip(),
+                                 "improve": improve.strip(), "recorded_by": _me() or "",
+                                 "attachments": files + _files_from_upload(uploads)}
+    project = _project_row(pid) or {}
+    avg = _average_rating(record["client_feedback"])
+    _notify(f"{project.get('project', '')} · client feedback" + (f" · {avg:g}/5" if avg else ""))
+
+
+def _handover_section(project: dict) -> None:
+    pid = project["id"]
+    record = _lifecycle(pid).get("delivery", {})
+    editable = _can_edit_stage(pid, "delivery")
+    fmt = lambda d: d.strftime("%d %b %Y") if d else "—"
+    st.subheader("Handover & client feedback")
+    st.caption("After delivery: get the client's signed delivery / acceptance confirmation, then their feedback. "
+               "Download the forms, send them to the client, and attach the signed copies here.")
+    left, right = st.columns(2)
+    with left, st.container(border=True):
+        acceptance = record.get("acceptance") or "Pending"
+        with st.container(horizontal=True, vertical_alignment="center"):
+            st.markdown(f"**Delivery confirmation** · handover  \n:{_ACCEPTANCE_BADGES.get(acceptance, 'gray')}-badge"
+                        f"[{acceptance}]" + (" :green-badge[:material/verified: Signed copy received]"
+                                             if record.get("confirmation_signed") else ""), width="stretch")
+            if editable and st.button("Edit", icon=":material/edit:", key=f"handover_edit_{pid}"):
+                _handover_dialog(pid)
+        if record.get("date") or record.get("received_by"):
+            receiver = " · ".join(x for x in (record.get("received_by"), record.get("receiver_designation")) if x)
+            facts = [("Handover date", fmt(record.get("date"))), ("DC no.", record.get("dc_number") or "—"),
+                     ("Handed over by", record.get("person") or "—"), ("Received by", receiver or "—"),
+                     ("Warranty", (f"{record['warranty_months']:g} months · until {fmt(record.get('warranty_until'))}"
+                                   if record.get("warranty_months") else "—"))]
+            cols = st.columns(3)
+            for i, (label, value) in enumerate(facts):
+                cols[i % 3].caption(label)
+                cols[i % 3].write(value)
+            if record.get("scope"):
+                st.caption("Scope delivered")
+                st.write(record["scope"])
+            if record.get("handover_remarks"):
+                st.caption("Client remarks / open points")
+                st.write(record["handover_remarks"])
+        else:
+            st.caption("Not handed over yet. Record the handover date, who received it, the acceptance and the "
+                       "signed confirmation.")
+        st.download_button("Download acceptance certificate (PDF)", data=lambda: _client_pdf(pid, "certificate"),
+                           file_name=f"{project['project']} - delivery acceptance certificate.pdf".replace("/", "-"),
+                           mime="application/pdf", icon=":material/description:", on_click="ignore",
+                           key=f"cert_pdf_{pid}", help="Pre-filled with the project, PO, handover and test details, "
+                                                       "for the client to sign")
+        _attachment_list(record.get("confirmation_files", []), f"handover_{pid}")
+    with right, st.container(border=True):
+        feedback = record.get("client_feedback") or {}
+        avg = _average_rating(feedback)
+        with st.container(horizontal=True, vertical_alignment="center"):
+            badge = (f":{'green' if avg >= 4 else 'orange' if avg >= 3 else 'red'}-badge[{avg:g} / 5]" if avg
+                     else ":gray-badge[No feedback yet]")
+            st.markdown(f"**Client feedback** · after delivery  \n{badge}"
+                        + (f" :blue-badge[Recommends us: {feedback['recommend']}]" if feedback.get("recommend") else ""),
+                        width="stretch")
+            if editable and st.button("Record feedback" if not feedback else "Edit", icon=":material/rate_review:",
+                                      key=f"client_feedback_edit_{pid}"):
+                _client_feedback_dialog(pid)
+        if feedback:
+            st.caption(f"{fmt(feedback.get('date'))} · "
+                       + " · ".join(x for x in (feedback.get("given_by"), feedback.get("designation")) if x))
+            for criterion in _FEEDBACK_CRITERIA:
+                score = (feedback.get("ratings") or {}).get(criterion)
+                st.markdown(f"{criterion}: :orange[{_stars(score)}]" if score else f"{criterion}: :gray[—]")
+            if feedback.get("good"):
+                st.caption("What we did well")
+                st.write(feedback["good"])
+            if feedback.get("improve"):
+                st.caption("What we can improve")
+                st.write(feedback["improve"])
+        else:
+            st.caption("Once delivered, send the feedback form to the client and record their ratings here.")
+        st.download_button("Download feedback form (PDF)", data=lambda: _client_pdf(pid, "feedback"),
+                           file_name=f"{project['project']} - client feedback form.pdf".replace("/", "-"),
+                           mime="application/pdf", icon=":material/description:", on_click="ignore",
+                           key=f"feedback_pdf_{pid}", help="A form for the client to fill in and sign")
+        _attachment_list(feedback.get("attachments", []), f"client_feedback_{pid}")
+
+
 def _delivery_testing() -> None:
     st.title("Delivery & testing")
     st.write("Delivery, installation, testing, commissioning and handover of each project.")
@@ -3996,6 +4211,8 @@ def _delivery_testing() -> None:
         _test_card(pid, "fat")
     with right:
         _test_card(pid, "sat")
+
+    _handover_section(project)
 
     st.subheader(f"Delivery & testing log ({len(rows)})")
     if not rows:

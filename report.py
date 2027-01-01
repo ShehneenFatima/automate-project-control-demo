@@ -269,6 +269,10 @@ def build_pdf(data: dict) -> bytes:
                           [3.4, 1.4, 1, 0.8, 1])
             pdf.ln(1.5)
 
+    if data.get("handover"):
+        pdf.section("Handover & client feedback")
+        pdf.pairs(data["handover"], columns=3)
+
     if data["deliveries"]:
         pdf.section("Delivery & testing log")
         pdf.table(["Date", "Activity", "Result", "By", "Details"], data["deliveries"], [1, 2, 1.4, 1.2, 3])
@@ -277,4 +281,145 @@ def build_pdf(data: dict) -> bytes:
         pdf.section("Documents on file")
         pdf.table(["File", "Where", "Uploaded", "By"], data["documents"], [3.2, 1.8, 1, 1.2])
 
+    return bytes(pdf.output())
+
+
+# ---------------------------------------------------------------------------
+# Documents for the client to sign: delivery / acceptance certificate and feedback form.
+# data: project, customer, po_number, po_date, handover_date, received_by, designation, scope, tests,
+# generated (see project_control.client_document_data).
+# ---------------------------------------------------------------------------
+
+def _doc_header(pdf: "_Report", title: str, subtitle: str, data: dict) -> None:
+    pdf.add_page()
+    pdf.set_font("Helvetica", "B", 16)
+    pdf.set_text_color(*INK)
+    pdf.cell(0, 9, _t(title), new_x="LMARGIN", new_y="NEXT")
+    pdf.set_font("Helvetica", "", 9)
+    pdf.set_text_color(*MUTED)
+    pdf.multi_cell(0, 4.6, _t(subtitle), new_x="LMARGIN", new_y="NEXT", align="L")
+    pdf.ln(2)
+    pdf.pairs([("Client", data["customer"]), ("Project", data["project"]),
+               ("PO number", data.get("po_number") or "________________"),
+               ("PO date", data.get("po_date") or "________________")], columns=2)
+
+
+def _lines(pdf: "_Report", label: str, count: int = 3) -> None:
+    pdf.set_font("Helvetica", "B", 9)
+    pdf.set_text_color(*INK)
+    pdf.cell(0, 6, _t(label), new_x="LMARGIN", new_y="NEXT")
+    pdf.set_draw_color(*LINE)
+    for _ in range(count):
+        pdf.ln(7)
+        pdf.line(14, pdf.get_y(), pdf.w - 14, pdf.get_y())
+    pdf.ln(3)
+
+
+def _signatures(pdf: "_Report", left: str, right: str) -> None:
+    if pdf.get_y() > pdf.h - 55:
+        pdf.add_page()
+    pdf.ln(4)
+    width = (pdf.w - 28 - 10) / 2
+    y = pdf.get_y()
+    for i, title in enumerate((left, right)):
+        x = 14 + i * (width + 10)
+        pdf.set_xy(x, y)
+        pdf.set_font("Helvetica", "B", 9.5)
+        pdf.set_text_color(*INK)
+        pdf.cell(width, 6, _t(title))
+        pdf.set_font("Helvetica", "", 8.5)
+        pdf.set_text_color(*MUTED)
+        for n, field in enumerate(("Name", "Designation", "Signature", "Date", "Company stamp")):
+            yy = y + 11 + n * 9
+            pdf.set_xy(x, yy)
+            pdf.cell(26, 5, _t(field))
+            pdf.set_draw_color(*LINE)
+            pdf.line(x + 26, yy + 4.5, x + width, yy + 4.5)
+    pdf.set_y(y + 11 + 5 * 9 + 2)
+
+
+def _tick(pdf: "_Report", x: float, y: float, label: str, checked: bool = False) -> float:
+    pdf.set_draw_color(*INK)
+    pdf.rect(x, y + 0.8, 3.6, 3.6)
+    if checked:
+        pdf.set_font("Helvetica", "B", 9)
+        pdf.set_xy(x - 0.1, y)
+        pdf.cell(3.8, 5, "X", align="C")
+    pdf.set_font("Helvetica", "", 9)
+    pdf.set_text_color(*INK)
+    pdf.set_xy(x + 5, y)
+    pdf.cell(pdf.get_string_width(_t(label)) + 2, 5, _t(label))
+    return x + 5 + pdf.get_string_width(_t(label)) + 8
+
+
+def build_certificate(data: dict) -> bytes:
+    pdf = _Report("Delivery & acceptance certificate", f"{data['project']} · {data['generated']}")
+    pdf.alias_nb_pages()
+    _doc_header(pdf, "Delivery & acceptance certificate",
+                "Confirmation by the client that the supply / system below was delivered, installed, tested and "
+                "handed over by AUTOMATE International.", data)
+    pdf.pairs([("Handover date", data.get("handover_date") or "________________"),
+               ("Delivery challan / DC no.", data.get("dc_number") or "________________"),
+               ("Warranty", data.get("warranty") or "________________")], columns=3)
+    pdf.section("Scope delivered")
+    pdf.set_font("Helvetica", "", 9.5)
+    pdf.set_text_color(*INK)
+    pdf.multi_cell(0, 5, _t(data.get("scope") or "_" * 95), new_x="LMARGIN", new_y="NEXT", align="L")
+    if data.get("tests"):
+        pdf.section("Tests carried out")
+        pdf.table(["Test", "Date", "Result", "Witnessed by"], data["tests"], [2.2, 1, 1.8, 2])
+    pdf.section("Client confirmation")
+    pdf.set_font("Helvetica", "", 9.5)
+    pdf.multi_cell(0, 5, _t("We confirm that the above scope has been delivered and handed over to us, and we accept it "
+                            "as marked below:"), new_x="LMARGIN", new_y="NEXT", align="L")
+    pdf.ln(2)
+    x, y = 14, pdf.get_y()
+    for option in ("Accepted", "Accepted with remarks (listed below)", "Not accepted"):
+        x = _tick(pdf, x, y, option)
+    pdf.set_y(y + 9)
+    _lines(pdf, "Remarks / open points", 3)
+    _signatures(pdf, "For the client", "For AUTOMATE International")
+    return bytes(pdf.output())
+
+
+FEEDBACK_SCALE = ["Excellent", "Good", "Average", "Poor", "Very poor"]
+
+
+def build_feedback_form(data: dict) -> bytes:
+    pdf = _Report("Client feedback form", f"{data['project']} · {data['generated']}")
+    pdf.alias_nb_pages()
+    _doc_header(pdf, "Client feedback form",
+                "Thank you for working with AUTOMATE International. Please rate our work on this project: your "
+                "feedback helps us improve.", data)
+    pdf.section("Your rating")
+    criteria = data["criteria"]
+    label_w = 70
+    col_w = (pdf.w - 28 - label_w) / len(FEEDBACK_SCALE)
+    pdf.set_draw_color(*LINE)
+    pdf.set_font("Helvetica", "B", 8)
+    pdf.set_fill_color(*HEAD)
+    pdf.cell(label_w, 7, "", border="B", fill=True)
+    for option in FEEDBACK_SCALE:
+        pdf.cell(col_w, 7, _t(option), border="B", fill=True, align="C")
+    pdf.ln()
+    pdf.set_font("Helvetica", "", 9)
+    for criterion in criteria:
+        y = pdf.get_y()
+        pdf.cell(label_w, 8, _t(criterion), border="B")
+        for i in range(len(FEEDBACK_SCALE)):
+            pdf.cell(col_w, 8, "", border="B")
+            pdf.set_draw_color(*INK)
+            pdf.rect(14 + label_w + i * col_w + col_w / 2 - 1.8, y + 2.2, 3.6, 3.6)
+            pdf.set_draw_color(*LINE)
+        pdf.ln()
+    pdf.ln(4)
+    pdf.set_font("Helvetica", "B", 9)
+    pdf.cell(0, 6, _t("Would you recommend AUTOMATE International to others?"), new_x="LMARGIN", new_y="NEXT")
+    x, y = 14, pdf.get_y()
+    for option in ("Yes", "Maybe", "No"):
+        x = _tick(pdf, x, y, option)
+    pdf.set_y(y + 9)
+    _lines(pdf, "What did we do well?", 2)
+    _lines(pdf, "What can we improve?", 2)
+    _signatures(pdf, "Feedback given by (client)", "Received by (AUTOMATE)")
     return bytes(pdf.output())
