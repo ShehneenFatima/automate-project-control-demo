@@ -231,6 +231,11 @@ def build_pdf(data: dict) -> bytes:
     if data["feedback"]:
         pdf.section("Client feedback (PO)")
         pdf.pairs(data["feedback"], columns=2)
+    if data.get("feedback_log"):
+        if not data["feedback"]:
+            pdf.section("Client feedback (PO)")
+        pdf.table(["Date", "From", "PO status", "Feedback", "Details", "Next follow-up"], data["feedback_log"],
+                  [1, 1.3, 1.1, 1.6, 3, 1.1])
 
     pdf.section("Stages")
     for stage in [s for s in data["stages"] if s["items"]]:
@@ -249,6 +254,20 @@ def build_pdf(data: dict) -> bytes:
         pdf.set_text_color(*MUTED)
         pdf.multi_cell(0, 4.6, _t("Nothing recorded yet: " + ", ".join(rest)), new_x="LMARGIN", new_y="NEXT", align="L")
         pdf.set_text_color(*INK)
+
+    if data.get("tests"):
+        pdf.section("Acceptance tests (FAT / SAT)")
+        for test in data["tests"]:
+            if pdf.get_y() > pdf.h - 40:
+                pdf.add_page()
+            pdf.set_font("Helvetica", "B", 9.5)
+            pdf.set_text_color(*INK)
+            pdf.cell(0, 6, _t(test["title"]), new_x="LMARGIN", new_y="NEXT")
+            pdf.pairs(test["items"], columns=3)
+            if test["punch"]:
+                pdf.table(["Punch point", "Responsible", "Target", "Status", "Closed on"], test["punch"],
+                          [3.4, 1.4, 1, 0.8, 1])
+            pdf.ln(1.5)
 
     if data["deliveries"]:
         pdf.section("Delivery & testing log")

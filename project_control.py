@@ -587,7 +587,43 @@ def _can_see_project(row: dict) -> bool:
         return True
     me = _me()
     return (row.get("created_by") == me or users.matches(row.get("lead_by"), me)
-            or users.matches(row.get("assigned_to"), me))
+            or users.matches(row.get("assigned_to"), me) or _on_stage_team(row["id"], me))
+
+
+def _stage_assignees(project_id, key: str) -> list[str]:
+    """Logins assigned to one stage of a project (read-only: never creates records)."""
+    return list(_data()["lifecycle"].get(project_id, {}).get(key, {}).get("assignees") or [])
+
+
+def _on_stage_team(project_id, user: str | None) -> bool:
+    stages = _data()["lifecycle"].get(project_id, {})
+    return bool(user) and any(user in (rec.get("assignees") or []) for rec in stages.values() if isinstance(rec, dict))
+
+
+def _is_team_lead(row: dict) -> bool:
+    return users.matches(row.get("assigned_to"), _me())
+
+
+def _can_assign(row: dict) -> bool:
+    """Who may hand out the stages of a lead: admins, the person who entered it and its team lead."""
+    return _admin() or _owns_project(row) or _is_team_lead(row)
+
+
+def _can_edit_stage(project_id, key: str) -> bool:
+    """A stage with assignees is edited by them (and by admins, the lead's owner and its team lead);
+    a stage without assignees by anyone working on the lead."""
+    row = _project_row(project_id)
+    if row is None:
+        return _admin()
+    if _can_assign(row):
+        return True
+    assignees = _stage_assignees(project_id, key)
+    return _me() in assignees if assignees else _can_see_project(row)
+
+
+def _people_names() -> list[str]:
+    """Full names of everyone who can log in, for the Team lead dropdown."""
+    return [users.display_name(u) for u in users.people()]
 
 
 def _can_change(entry: dict | None, project_id=None) -> bool:
@@ -796,7 +832,7 @@ def _project_edit_row(row: dict, project_names: list, customers: list, natures: 
     choice(cols[1], "Customer", customers, row["customer"], "Select or type a customer", "customer")
     choice(cols[2], "Nature of inquiry", natures, row.get("nature", ""), "Select or type", "nature")
     choice(cols[3], "Lead by", senders, row.get("lead_by", ""), "Who sent it", "lead_by")
-    choice(cols[4], "Assigned engineer", engineers, row.get("assigned_to", ""), "Assign", "assigned_to")
+    choice(cols[4], "Team lead", engineers, row.get("assigned_to", ""), "Team lead", "assigned_to")
     choice(cols[5], "Stage", stages, row["stage"], "Select or type a stage", "stage")
     progress_options = sorted(_with_current(_PROGRESS_OPTIONS, row["progress"]))
     cols[6].selectbox("Progress", progress_options, index=progress_options.index(row["progress"]),
@@ -836,10 +872,10 @@ def _project_editor_rows() -> None:
     natures = _merged_options(_INQUIRY_NATURE, {r.get("nature", "") for r in saved})
     stages = _merged_options(_PROJECT_STAGES, {r["stage"] for r in saved})
     senders = _merged_options(_LEAD_SOURCES, {r.get("lead_by", "") for r in saved})
-    engineers = _merged_options(_ENGINEERS, {r.get("assigned_to", "") for r in saved})
+    engineers = _merged_options(_people_names() or _ENGINEERS, {r.get("assigned_to", "") for r in saved})
 
     header = st.columns(_ROW_WIDTHS, vertical_alignment="bottom")
-    labels = ["Project", "Customer", "Nature of inquiry", "Lead by", "Engineer", "Stage", "Progress",
+    labels = ["Project", "Customer", "Nature of inquiry", "Lead by", "Team lead", "Stage", "Progress",
               "Bid due date", "Delivery date", "Health", ""]
     for col, label in zip(header, labels):
         col.markdown(f"**{label}**")
@@ -2225,12 +2261,17 @@ def _stage_summary(project: dict, key: str) -> None:
         approved = sum(item["status"] == "Approved" for item in items)
         st.caption(f"Design items: **{len(items)}** · approved **{approved}** · manage them on **Design & reviews**. "
                    "Mark this stage *Not applicable* if the design was finished before the PO.")
+    elif key == "po":
+        record = _lifecycle(pid).get("po", {})
+        if _po_status(pid) != "Received" and (pid, "po") not in _stage_editing():
+            _feedback_table(record)
     elif key == "delivery":
         rows = _deliveries(pid)
         done = sum(r["result"] in {"Completed / passed", "Accepted by client"} for r in rows)
         issues = sum(r["result"] in {"Issues found", "Rejected"} for r in rows)
-        st.caption(f"Delivery / testing entries: **{len(rows)}** · completed **{done}** · open issues **{issues}** · "
-                   "manage them on **Delivery & testing**.")
+        st.caption(f"FAT: **{_test_result(pid, 'fat')}** · SAT: **{_test_result(pid, 'sat')}** · open punch points "
+                   f"**{_open_punch(pid)}** · delivery / testing entries: **{len(rows)}** (completed **{done}**, "
+                   f"issues **{issues}**) · manage them on **Delivery & testing**.")
 
 
 def _field_widget(spec: tuple, current, key: str, project_id: int):
@@ -2287,25 +2328,93 @@ def _stage_details(record: dict, date_label: str, person_label: str, fields: lis
         st.caption("Nothing recorded for this stage yet.")
 
 
+# PO stage: "Received" shows the PO details; anything else opens the client feedback form.
+# "Not received" is stored as "Awaiting" (the value older entries and the dashboard use).
+_PO_CHOICES = ["Received", "Not received", "On hold", "Lost"]
+_PO_STORED = {"Not received": "Awaiting"}
+_PO_SHOWN = {"Awaiting": "Not received"}
+_PO_RECEIVED_FIELDS = ["approved_by", "po_number", "po_value"]
+_FEEDBACK_ENTRY = ["feedback_date", "feedback_from", "feedback_type", "feedback", "next_follow_up"]
+_PO_FEEDBACK_FIELDS = {
+    "Not received": ["delay_reason", *_FEEDBACK_ENTRY, "delay_note"],
+    "On hold": ["delay_reason", *_FEEDBACK_ENTRY, "delay_note"],
+    "Lost": ["loss_reason", "competitor", "competitor_price", *_FEEDBACK_ENTRY, "delay_note"],
+}
+
+
+def _feedback_log(record: dict) -> list[dict]:
+    """Every client feedback on a PO that has not come, oldest first (older single entries included)."""
+    log = list(record.get("feedback_log") or [])
+    if not log and any(record.get(f) not in (None, "", _NONE) for f in ("feedback_type", "feedback")):
+        log = [{name: record.get(name) for name in _FEEDBACK_ENTRY}]
+    return log
+
+
+def _feedback_frame(log: list[dict]) -> pd.DataFrame:
+    return pd.DataFrame([{
+        "Date": e.get("feedback_date"), "From (client)": e.get("feedback_from") or "",
+        "PO status": _PO_SHOWN.get(e.get("status"), e.get("status") or ""),
+        "Feedback": _reason(e.get("feedback_type")) or "", "Details": e.get("feedback") or "",
+        "Next follow-up": e.get("next_follow_up"), "Logged by": users.display_name(e.get("by")) if e.get("by") else "",
+    } for e in reversed(log)])
+
+
+def _feedback_table(record: dict) -> None:
+    log = _feedback_log(record)
+    if log:
+        st.markdown(f"**Client feedback history ({len(log)})**")
+        st.dataframe(_feedback_frame(log), hide_index=True, width="stretch",
+                     column_config={"Date": st.column_config.DateColumn(format="DD MMM YYYY"),
+                                    "Next follow-up": st.column_config.DateColumn(format="DD MMM YYYY"),
+                                    "Details": st.column_config.TextColumn(width="large")})
+
+
 def _stage_form(project: dict, key: str, title: str, date_label: str, person_label: str, fields: list) -> None:
     pid = project["id"]
     record = _stage(pid, key)
     form = f"lifecycle_{pid}_{key}"
     version = _form_version(form)
     k = lambda name: f"{form}_{name}_{version}"
-    with st.form(f"{form}_form_{version}"):
+    po_choice = None
+    if key == "po":  # outside the form, so the right fields appear as soon as it is changed
         st.markdown(f"**Edit stage · {title}**")
+        po_choice = st.segmented_control(
+            "PO status", _PO_CHOICES, required=True, key=k("po_choice"),
+            default=_PO_SHOWN.get(record.get("po_status") or "Awaiting", record.get("po_status") or "Not received"))
+        if po_choice != "Received":
+            _feedback_table(record)
+        names = _PO_RECEIVED_FIELDS if po_choice == "Received" else _PO_FEEDBACK_FIELDS[po_choice]
+        specs = {spec[0]: spec for spec in fields}
+        fields = [specs[name] for name in names if name in specs]
+    with st.form(f"{form}_form_{version}"):
+        if po_choice and po_choice != "Received":
+            st.markdown(f"**Client feedback** · PO {po_choice.lower()}  \n"
+                        ":gray[Log each follow-up with the client: it is added to the history above.]")
+        elif not po_choice:
+            st.markdown(f"**Edit stage · {title}**")
         cols = st.columns(3)
         with cols[0]:
             status = st.selectbox(
-                "Status", _STATUS_OPTIONS,
+                "Stage status", _STATUS_OPTIONS,
                 index=_STATUS_OPTIONS.index(record.get("status", "Not started")), key=k("status"),
             )
         with cols[1]:
-            when = st.date_input(date_label, value=record.get("date"), format="DD/MM/YYYY", key=k("date"))
+            if po_choice and po_choice != "Received":
+                when = record.get("date")  # the PO date stays empty until the PO comes
+                st.date_input("Follow-up date", value=date.today(), format="DD/MM/YYYY", key=k("feedback_date"))
+            else:
+                when = st.date_input(date_label, value=record.get("date"), format="DD/MM/YYYY", key=k("date"))
         with cols[2]:
             person = st.text_input(person_label, value=record.get("person", ""), key=k("person")).strip()
-        values = {spec[0]: _field_widget(spec, record.get(spec[0]), k(spec[0]), pid) for spec in fields}
+        new_entry = po_choice and po_choice != "Received"
+        values = {}
+        for spec in fields:
+            if new_entry and spec[0] == "feedback_date":
+                values["feedback_date"] = st.session_state.get(k("feedback_date"))
+                continue
+            # a new feedback starts empty; reasons and competitor keep what was saved
+            current = None if new_entry and spec[0] in _FEEDBACK_ENTRY else record.get(spec[0])
+            values[spec[0]] = _field_widget(spec, current, k(spec[0]), pid)
         notes = st.text_area("Notes", value=record.get("notes", ""), height=80, key=k("notes")).strip()
         uploads = st.file_uploader("Attach files from PC", accept_multiple_files=True, key=k("files"))
         with st.container(horizontal=True):
@@ -2316,6 +2425,16 @@ def _stage_form(project: dict, key: str, title: str, date_label: str, person_lab
         _reset_form(form)
         st.rerun()
     if submitted:
+        if po_choice:
+            values["po_status"] = _PO_STORED.get(po_choice, po_choice)
+            if po_choice != "Received":
+                entry = {name: values.pop(name, None) for name in _FEEDBACK_ENTRY}
+                entry["feedback_date"] = st.session_state.get(k("feedback_date")) or date.today()
+                if any(entry.get(f) not in (None, "", _NONE) for f in ("feedback_type", "feedback", "feedback_from")):
+                    log = _feedback_log(record)
+                    log.append({**entry, "status": values["po_status"], "by": _me() or ""})
+                    record["feedback_log"] = log
+                    values.update(entry)  # the latest feedback also shows on the Dashboard
         record.update(status=status, date=when, person=person, notes=notes, **values)
         record.setdefault("attachments", []).extend(_files_from_upload(uploads))
         _reset_form(form)
@@ -2592,6 +2711,60 @@ def _stage_stepper(pid: int, statuses: dict, current: str) -> None:
     )
 
 
+def _save_assignments(project: dict, form: str) -> None:
+    pid = project["id"]
+    if not _can_assign(project):
+        return
+    changes = []
+    for key, title, *_ in _LIFECYCLE:
+        chosen = list(st.session_state.get(f"{form}_{key}") or [])
+        if chosen == _stage_assignees(pid, key):
+            continue
+        record = _stage(pid, key)
+        record.update(assignees=chosen, assigned_by=_me() or "", assigned_on=date.today())
+        changes.append(f"{title}: " + (", ".join(users.display_name(u) for u in chosen) or "nobody"))
+    if changes:
+        _log(f"Stages assigned · {project['project']} · " + " · ".join(changes) + f" · by {_current_user()}")
+        st.session_state.projectflow_notice = f"Assignments saved for {project['project']}."
+    else:
+        st.session_state.projectflow_notice = "No changes to the assignments."
+
+
+def _team_panel(project: dict) -> None:
+    """Team lead of the lead, and who is assigned to each stage."""
+    pid = project["id"]
+    lead = project.get("assigned_to")
+    st.markdown(f"**Team lead:** {lead or ':orange[not assigned yet]'}"
+                + (f"  \n:gray[{_assignment_note(project)}]" if lead and _assignment_note(project) else ""))
+    st.caption("The team lead (set in the Team lead column on the **Leads** page) hands out the stages to team "
+               "members. Each person sees this lead, gets the stage under **My tasks**, and edits the stages "
+               "assigned to them.")
+    people = users.people()
+    if not _can_assign(project):
+        rows = [{"Stage": title, "Assigned to": ", ".join(users.display_name(u) for u in _stage_assignees(pid, key))
+                 or "—"} for key, title, *_ in _LIFECYCLE]
+        st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
+        st.caption(":material/lock: Only the team lead, the person who entered the lead, or an admin can change these.")
+        return
+    form = f"team_{pid}_{_form_version(f'team_{pid}')}"
+    with st.form(form, border=False):
+        for phase_title, keys in _PHASES:
+            st.markdown(f"**{phase_title}**")
+            cols = st.columns(2)
+            for i, key in enumerate(keys):
+                current = _stage_assignees(pid, key)
+                options = list(dict.fromkeys([*people, *current]))
+                cols[i % 2].multiselect(_STAGE_TITLES[key], options, default=current, format_func=users.display_name,
+                                        placeholder="Assign people", key=f"{form}_{key}")
+        st.form_submit_button("Save assignments", type="primary", icon=":material/group_add:",
+                              on_click=_save_assignments, args=(project, form))
+
+
+def _assignee_text(project_id, key: str) -> str:
+    names = [users.display_name(u).split()[0] for u in _stage_assignees(project_id, key)]
+    return ("  ·  " + ", ".join(names)) if names else ""
+
+
 def _tracker() -> None:
     st.title("Project Tracker")
     st.write("Follow each inquiry from the first contact to delivery. Save each stage as it moves forward.")
@@ -2607,7 +2780,7 @@ def _tracker() -> None:
     po_status = _po_status(pid)
     metrics = st.columns([2, 2, 1.2], vertical_alignment="center")
     metrics[0].metric("Current stage", current)
-    metrics[1].metric("PO", po_status, _money(po["po_value"]) if po.get("po_value") else None, delta_color="off")
+    metrics[1].metric("PO", _PO_SHOWN.get(po_status, po_status), _money(po["po_value"]) if po.get("po_value") else None, delta_color="off")
     metrics[2].download_button(
         "Project report (PDF)", data=lambda: _report_pdf(pid), on_click="ignore", type="primary",
         file_name=f"{project['project']} - report {date.today():%Y-%m-%d}.pdf".replace("/", "-"),
@@ -2616,6 +2789,8 @@ def _tracker() -> None:
              "as of today. Download it at any stage, or when the project is complete.")
     with st.container(border=True):
         _stage_stepper(pid, statuses, current)
+    with st.expander("Team & assignments", icon=":material/groups:"):
+        _team_panel(project)
     with st.expander("Summary", icon=":material/table_chart:"):
         _tracker_summary_table(pid, statuses)
 
@@ -2646,7 +2821,7 @@ def _tracker() -> None:
             _, title, date_label, person_label, fields = next(spec for spec in _LIFECYCLE if spec[0] == key)
             status = statuses[key]
             panel = f"stage_panel_{pid}_{key}"
-            with st.expander(f"{number}. {title}  —  {status}", icon=_STATUS_ICONS[status],
+            with st.expander(f"{number}. {title}  —  {status}{_assignee_text(pid, key)}", icon=_STATUS_ICONS[status],
                              expanded=_open_stages().get(panel, title == current), key=panel,
                              on_change=_remember_stage_panel, args=(panel,)):
                 _stage_summary(project, key)
@@ -2657,12 +2832,17 @@ def _tracker() -> None:
                     _attachment_list(record.get("attachments", []), f"stage_{pid}_{key}")
                     continue
                 _attachment_list(record.get("attachments", []), f"stage_{pid}_{key}")
-                if (pid, key) in editing:
+                if (pid, key) in editing and _can_edit_stage(pid, key):
                     _stage_form(project, key, title, date_label, person_label, fields)
                 else:
                     _stage_details(record, date_label, person_label, fields)
-                    st.button("Edit stage", icon=":material/edit:", key=f"stage_edit_{pid}_{key}",
-                              on_click=editing.add, args=((pid, key),))
+                    if _can_edit_stage(pid, key):
+                        st.button("Edit stage", icon=":material/edit:", key=f"stage_edit_{pid}_{key}",
+                                  on_click=editing.add, args=((pid, key),))
+                    else:
+                        st.caption(":material/lock: This stage is assigned to "
+                                   + ", ".join(users.display_name(u) for u in _stage_assignees(pid, key))
+                                   + ". Only they, the team lead or an admin can edit it.")
 
 
 def _tracker_summary_table(pid: int, statuses: dict) -> None:
@@ -2678,6 +2858,7 @@ def _tracker_summary_table(pid: int, statuses: dict) -> None:
                         _days(_lifecycle(pid).get(key, {}).get("plan_end"))),
                     "Delay (days)": _stage_delay(pid, key),
                     "By": _lifecycle(pid).get(key, {}).get("person", ""),
+                    "Assigned to": ", ".join(users.display_name(u) for u in _stage_assignees(pid, key)),
                     "Files": len(_lifecycle(pid).get(key, {}).get("attachments", [])),
                 }
                 for number, (key, title, *_) in enumerate(_LIFECYCLE, start=1)
@@ -3153,6 +3334,9 @@ def project_report_data(project: dict) -> dict:
     po_specs = {spec[0]: spec for spec in next(s for s in _LIFECYCLE if s[0] == "po")[4]}
     feedback = [(po_specs[name][1], _stage_value_text(po_specs[name], po[name])) for name in feedback_fields
                 if name in po_specs and po.get(name) not in (None, "", 0, 0.0, _NONE)]
+    feedback_log = [[fmt(_days(e.get("feedback_date"))), e.get("feedback_from") or "",
+                     _PO_SHOWN.get(e.get("status"), e.get("status") or ""), _reason(e.get("feedback_type")) or "",
+                     e.get("feedback") or "", fmt(_days(e.get("next_follow_up")))] for e in _feedback_log(po)]
 
     stages = []
     for number, (key, title, date_label, person_label, fields) in enumerate(_LIFECYCLE, start=1):
@@ -3176,6 +3360,22 @@ def project_report_data(project: dict) -> dict:
             items.append(("Files", f"{len(record['attachments'])} attached"))
         stages.append({"number": number, "title": title, "status": _stage_status(pid, key), "items": items})
 
+    tests = []
+    for kind, (short, name, *_rest) in _TESTS.items():
+        t = _test(pid, kind)
+        if not t:
+            continue
+        tests.append({"title": f"{short} · {name}", "items": [
+            (label, value) for label, value in [
+                ("Result", t.get("result") or "Not planned"), ("Planned", fmt(_days(t.get("planned")))),
+                ("Actual", fmt(_days(t.get("actual")))), ("Location", t.get("location", "")),
+                ("Procedure / ITP", t.get("procedure", "")), ("Our team", t.get("our_team", "")),
+                ("Client witness", t.get("witness", "")), ("Third-party inspector", t.get("inspector", "")),
+                ("Certificate", (f"Signed by {t.get('signed_by') or '-'} on {fmt(_days(t.get('signed_on')))}"
+                                 if t.get("signed") else "Not signed yet")),
+                ("Remarks", t.get("remarks", ""))] if value not in ("", None, "-")],
+            "punch": [[p.get("item", ""), p.get("responsible", ""), fmt(_days(p.get("target"))), p.get("status", ""),
+                       fmt(_days(p.get("closed_on")))] for p in t.get("punch", [])]})
     deliveries = [[fmt(r.get("date")), r["activity"], r["result"], r.get("done_by", ""), r.get("description", "")]
                   for r in sorted(_deliveries(pid), key=lambda r: r.get("date") or date.min)]
     documents = [[f["name"], "Lead documents", fmt(f.get("uploaded")), f.get("by", "")]
@@ -3195,7 +3395,7 @@ def project_report_data(project: dict) -> dict:
         "project": project["project"], "customer": project["customer"], "status": status,
         "generated": date.today().strftime("%d %b %Y"), "user": _current_user(),
         "summary": [("Inquiry reference", inquiry.get("reference", "")), ("Nature of inquiry", project.get("nature", "")),
-                    ("Lead by", project.get("lead_by", "")), ("Engineer", project.get("assigned_to") or "Not assigned"),
+                    ("Lead by", project.get("lead_by", "")), ("Team lead", project.get("assigned_to") or "Not assigned"),
                     ("Stage", project["stage"]), ("Progress", f"{project['progress']}%"),
                     ("Health", project["health"]), ("Inquiry received", fmt(_days(inquiry.get("date")))),
                     ("Bid due date", fmt(_bid_due(pid))),
@@ -3204,7 +3404,8 @@ def project_report_data(project: dict) -> dict:
                     ("Customer contact", inquiry.get("source", "")), ("Received via", inquiry.get("channel", ""))],
         "delay_days": delay, "delay_note": delay_note, "schedule": schedule, "commercial": commercial,
         "sourcing": sourcing, "sourcing_totals": sourcing_totals, "feedback": feedback, "stages": stages,
-        "deliveries": deliveries, "documents": documents,
+        "deliveries": deliveries, "documents": documents, "feedback_log": feedback_log,
+        "tests": tests,
     }
 
 
@@ -3594,6 +3795,167 @@ def _edit_delivery(entry_id: str) -> None:
             _notify(f"Delivery / testing entry updated · {row['activity']}")
 
 
+# ---------------------------------------------------------------------------
+# Acceptance tests: FAT (at our workshop, before dispatch) and SAT (at site, after installation and
+# commissioning). Each has its plan, witnesses, result, client sign-off, documents and a punch list.
+# Stored on the project's Delivery stage: lifecycle[pid]["delivery"]["fat" | "sat"].
+# ---------------------------------------------------------------------------
+
+_TESTS = {
+    "fat": ("FAT", "Factory acceptance test", "Our workshop / factory",
+            "Before dispatch: the panel / system is tested at our workshop in front of the client."),
+    "sat": ("SAT", "Site acceptance test", "Client site",
+            "After installation and commissioning: the system is tested at site in the real process."),
+}
+_TEST_RESULTS = ["Not planned", "Scheduled", "In progress", "Passed", "Passed with punch points",
+                 "Failed - re-test needed", "Waived by client"]
+_TEST_BADGES = {"Not planned": "gray", "Scheduled": "blue", "In progress": "blue", "Passed": "green",
+                "Passed with punch points": "orange", "Failed - re-test needed": "red", "Waived by client": "gray"}
+_PUNCH_STATUS = ["Open", "Closed"]
+
+
+def _test(pid: int, kind: str) -> dict:
+    return _lifecycle(pid).get("delivery", {}).get(kind, {})
+
+
+def _open_punch(pid: int, kind: str | None = None) -> int:
+    kinds = [kind] if kind else list(_TESTS)
+    return sum(p.get("status") != "Closed" for k in kinds for p in _test(pid, k).get("punch", []))
+
+
+def _test_result(pid: int, kind: str) -> str:
+    return _test(pid, kind).get("result") or "Not planned"
+
+
+@st.dialog("Acceptance test", width="large")
+def _test_dialog(pid: int, kind: str) -> None:
+    short, name, default_place, _ = _TESTS[kind]
+    test = _test(pid, kind)
+    st.markdown(f"**{short} · {name}**")
+    with st.form(f"test_{pid}_{kind}", border=False):
+        cols = st.columns(3)
+        result = cols[0].selectbox("Status / result", _TEST_RESULTS,
+                                   index=_index_of(_TEST_RESULTS, test.get("result"), 0))
+        planned = cols[1].date_input("Planned date", value=test.get("planned"), format="DD/MM/YYYY")
+        actual = cols[2].date_input("Actual date", value=test.get("actual"), format="DD/MM/YYYY")
+        cols = st.columns(2)
+        place = cols[0].text_input("Location", value=test.get("location") or default_place)
+        procedure = cols[1].text_input("Test procedure / ITP reference", value=test.get("procedure", ""),
+                                       placeholder="e.g. FAT-PEP-001 rev 0")
+        cols = st.columns(3)
+        ours = cols[0].text_input("Tested by (our team)", value=test.get("our_team", ""))
+        client = cols[1].text_input("Witnessed by (client)", value=test.get("witness", ""))
+        third = cols[2].text_input("Third-party inspector (if any)", value=test.get("inspector", ""))
+        cols = st.columns(3)
+        signed = cols[0].toggle("Certificate signed by client", value=bool(test.get("signed")))
+        signed_by = cols[1].text_input("Signed by", value=test.get("signed_by", ""))
+        signed_on = cols[2].date_input("Signed on", value=test.get("signed_on"), format="DD/MM/YYYY")
+        remarks = st.text_area("Results / remarks", value=test.get("remarks", ""), height=90,
+                               placeholder="What was tested (I/O check, interlocks, SCADA screens, loop tests...) "
+                                           "and the outcome")
+        uploads = st.file_uploader("Attach files (test report, signed certificate, photos)",
+                                   accept_multiple_files=True)
+        saved = st.form_submit_button("Save", type="primary", icon=":material/save:")
+    if saved:
+        record = _stage(pid, "delivery").setdefault(kind, {})
+        record.update(result=result, planned=planned, actual=actual, location=place.strip(),
+                      procedure=procedure.strip(), our_team=ours.strip(), witness=client.strip(),
+                      inspector=third.strip(), signed=signed, signed_by=signed_by.strip(), signed_on=signed_on,
+                      remarks=remarks.strip(), updated_by=_me() or "")
+        record.setdefault("attachments", []).extend(_files_from_upload(uploads))
+        record.setdefault("punch", [])
+        project = _project_row(pid) or {}
+        _notify(f"{project.get('project', '')} · {short} · {result.lower()}")
+
+
+def _save_punch(pid: int, kind: str, widget: str) -> None:
+    frame = st.session_state.get(f"{widget}_value")
+    if frame is None:
+        return
+    def clean(value):
+        return None if value is None or (not isinstance(value, (list, dict)) and pd.isna(value)) else value
+
+    def day(value):
+        value = clean(value)
+        value = value.date() if isinstance(value, (pd.Timestamp, datetime)) else value
+        return value if isinstance(value, date) else None
+
+    items = []
+    for row in frame.to_dict("records"):
+        text = str(clean(row.get("Punch point")) or "").strip()
+        if not text:
+            continue
+        status = row.get("Status") if row.get("Status") in _PUNCH_STATUS else "Open"
+        closed = day(row.get("Closed on"))
+        if status == "Closed" and not closed:
+            closed = date.today()
+        items.append({"item": text, "responsible": str(clean(row.get("Responsible")) or "").strip(),
+                      "target": day(row.get("Target date")), "status": status,
+                      "closed_on": closed if status == "Closed" else None})
+    _stage(pid, "delivery").setdefault(kind, {})["punch"] = items
+    st.session_state.projectflow_notice = f"{_TESTS[kind][0]} punch list saved · {_open_punch(pid, kind)} open."
+
+
+def _punch_list(pid: int, kind: str, editable: bool) -> None:
+    items = _test(pid, kind).get("punch", [])
+    frame = pd.DataFrame([{"Punch point": p.get("item", ""), "Responsible": p.get("responsible", ""),
+                           "Target date": p.get("target"), "Status": p.get("status", "Open"),
+                           "Closed on": p.get("closed_on")} for p in items],
+                         columns=["Punch point", "Responsible", "Target date", "Status", "Closed on"])
+    config = {"Punch point": st.column_config.TextColumn(width="large", required=True),
+              "Target date": st.column_config.DateColumn(format="DD MMM YYYY"),
+              "Closed on": st.column_config.DateColumn(format="DD MMM YYYY"),
+              "Status": st.column_config.SelectboxColumn(options=_PUNCH_STATUS, default="Open", required=True)}
+    if not editable:
+        if items:
+            st.dataframe(frame, hide_index=True, width="stretch", column_config=config)
+        else:
+            st.caption("No punch points.")
+        return
+    widget = f"punch_{pid}_{kind}_{_form_version(f'punch_{pid}_{kind}')}"
+    st.session_state[f"{widget}_value"] = st.data_editor(
+        frame, num_rows="dynamic", hide_index=True, width="stretch", column_config=config, key=widget)
+    st.button("Save punch list", icon=":material/save:", key=f"{widget}_save", on_click=_save_punch,
+              args=(pid, kind, widget))
+
+
+def _test_card(pid: int, kind: str) -> None:
+    short, name, _, about = _TESTS[kind]
+    test = _test(pid, kind)
+    result = _test_result(pid, kind)
+    editable = _can_edit_stage(pid, "delivery")
+    with st.container(border=True):
+        with st.container(horizontal=True, vertical_alignment="center"):
+            st.markdown(f"**{short}** · {name}  \n:{_TEST_BADGES.get(result, 'gray')}-badge[{result}]"
+                        + (" :green-badge[:material/verified: Certificate signed]" if test.get("signed") else ""),
+                       width="stretch")
+            if editable and st.button("Edit", icon=":material/edit:", key=f"test_edit_{pid}_{kind}"):
+                _test_dialog(pid, kind)
+        if not test:
+            st.caption(about)
+        else:
+            fmt = lambda d: d.strftime("%d %b %Y") if d else "—"
+            facts = [("Planned", fmt(test.get("planned"))), ("Actual", fmt(test.get("actual"))),
+                     ("Location", test.get("location") or "—"), ("Procedure / ITP", test.get("procedure") or "—"),
+                     ("Our team", test.get("our_team") or "—"), ("Client witness", test.get("witness") or "—")]
+            if test.get("inspector"):
+                facts.append(("Third-party inspector", test["inspector"]))
+            if test.get("signed"):
+                facts.append(("Signed by", f"{test.get('signed_by') or '—'} · {fmt(test.get('signed_on'))}"))
+            cols = st.columns(3)
+            for i, (label, value) in enumerate(facts):
+                cols[i % 3].caption(label)
+                cols[i % 3].write(value)
+            if test.get("remarks"):
+                st.caption("Results / remarks")
+                st.write(test["remarks"])
+        open_count, total = _open_punch(pid, kind), len(test.get("punch", []))
+        with st.expander(f"Punch list · {open_count} open of {total}", icon=":material/checklist:",
+                         expanded=bool(open_count)):
+            _punch_list(pid, kind, editable)
+        _attachment_list(test.get("attachments", []), f"test_{pid}_{kind}")
+
+
 def _delivery_testing() -> None:
     st.title("Delivery & testing")
     st.write("Delivery, installation, testing, commissioning and handover of each project.")
@@ -3604,22 +3966,36 @@ def _delivery_testing() -> None:
     rows = _deliveries(pid)
     stage = _lifecycle(pid).get("delivery", {})
 
-    cols = st.columns(5)
+    cols = st.columns(6)
     delivery = _delivery_date(project.get("target_delivery"))
     late = delivery and delivery < date.today() and _stage_status(pid, "delivery") not in _CLOSED
     confirmed = _delivery_confirmed(project)
     late = late and confirmed
-    cols[4].metric("Delivery date", "Not confirmed" if not confirmed else delivery.strftime("%d %b %Y")
+    cols[5].metric("Delivery date", "Not confirmed" if not confirmed else delivery.strftime("%d %b %Y")
                    if delivery else "Not set",
                    delta=f"{(date.today() - delivery).days} days late" if late else None, delta_color="inverse",
                    help="Date the project must be delivered to the customer. Set it in the Delivery date column "
                         "on the Leads page.")
     cols[0].metric("Delivery stage", _stage_status(pid, "delivery"))
-    cols[1].metric("Client acceptance", stage.get("acceptance") or "Pending")
-    cols[2].metric("Completed / passed", str(sum(r["result"] in {"Completed / passed", "Accepted by client"} for r in rows)))
-    cols[3].metric("Open issues", str(sum(r["result"] in {"Issues found", "Rejected"} for r in rows)))
+    short = {"Passed with punch points": "Passed + punch", "Failed - re-test needed": "Failed", "Waived by client": "Waived"}
+    cols[1].metric("FAT", short.get(_test_result(pid, "fat"), _test_result(pid, "fat")),
+                   help=f"Factory acceptance test: {_test_result(pid, 'fat')}")
+    cols[2].metric("SAT", short.get(_test_result(pid, "sat"), _test_result(pid, "sat")),
+                   help=f"Site acceptance test: {_test_result(pid, 'sat')}")
+    cols[3].metric("Open punch points", str(_open_punch(pid)),
+                   help="Open points from FAT and SAT, plus log entries with issues found or rejected")
+    cols[4].metric("Client acceptance", stage.get("acceptance") or "Pending")
     st.caption("Delivery stage and client acceptance are set in the **Project Tracker** "
                "(Phase 2 · Delivery, testing & handover).")
+
+    st.subheader("Acceptance tests")
+    st.caption("FAT at our workshop before dispatch → delivery & installation → commissioning → SAT at site → "
+               "handover. Record the plan, witnesses, result and client sign-off, and track punch points to closure.")
+    left, right = st.columns(2)
+    with left:
+        _test_card(pid, "fat")
+    with right:
+        _test_card(pid, "sat")
 
     st.subheader(f"Delivery & testing log ({len(rows)})")
     if not rows:

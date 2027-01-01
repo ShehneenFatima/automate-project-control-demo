@@ -359,6 +359,37 @@ def _task_card(task: dict) -> None:
                           on_click=_complete, args=(task["id"],))
 
 
+def _my_stages(user: str) -> list[dict]:
+    """Project stages the team lead assigned to this user (open ones first)."""
+    rows = []
+    for project in pc._data()["projects"]:
+        if not project.get("saved"):
+            continue
+        stages = pc._data()["lifecycle"].get(project["id"], {})
+        for key, title, *_ in pc._LIFECYCLE:
+            record = stages.get(key, {})
+            if user in (record.get("assignees") or []):
+                rows.append({"Project": pc._project_label(project), "Stage": title,
+                             "Status": record.get("status", "Not started"),
+                             "Assigned by": display_name(record.get("assigned_by", "")),
+                             "Assigned on": record.get("assigned_on"),
+                             "Due": record.get("plan_end"), "Team lead": project.get("assigned_to") or ""})
+    return sorted(rows, key=lambda r: (r["Status"] in pc._CLOSED, r["Due"] or date.max))
+
+
+def _stages_section(user: str) -> None:
+    stages = _my_stages(user)
+    if not stages:
+        return
+    open_stages = [r for r in stages if r["Status"] not in pc._CLOSED]
+    st.subheader(f"Project stages assigned to you ({len(open_stages)} open)")
+    st.caption("Given to you by the team lead in **Project Tracker → Team & assignments**. Update them in the "
+               "**Project Tracker**; a stage is closed when its status is Done or Not applicable.")
+    st.dataframe(pd.DataFrame(stages), hide_index=True, width="stretch",
+                 column_config={"Assigned on": st.column_config.DateColumn(format="DD MMM YYYY"),
+                                "Due": st.column_config.DateColumn("Planned finish", format="DD MMM YYYY")})
+
+
 def my_tasks_page() -> None:
     user = _current_user()
     st.title("My tasks")
@@ -373,6 +404,9 @@ def my_tasks_page() -> None:
         st.metric("Overdue", sum(_is_overdue(t) for t in open_tasks), border=True)
         st.metric("Completed", len(done), border=True)
 
+    _stages_section(user)
+    if mine:
+        st.subheader("Tasks from your manager")
     if not open_tasks:
         st.success("You're all caught up: no open tasks.", icon=":material/task_alt:")
     for task in open_tasks:
